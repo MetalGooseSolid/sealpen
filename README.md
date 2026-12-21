@@ -1,13 +1,15 @@
-# agentbox
+# podbox
 
-Isolated per-project environments for AI agents on rootless Podman, with
-options for desktop environments and GPU acceleration.
+A simple, opinionated Podman wrapper for sandboxing, built mainly for
+running AI agents.
 
-agentbox is a thin control layer over Podman: one command to create, enter,
-share storage between, and tear down per-project environments for agents.
+podbox gives each project its own isolated environment on rootless Podman,
+either a GPU-accelerated desktop or a headless shell, with one command each
+to create it, enter it, share storage with it, and tear it down.
 
-Status: early. The script logic is tested against stand-ins; real-host
-testing is in progress.
+Status: early. Headless environments, tools, GPU pass-through and shared
+storage have been verified on a Linux host; the desktop profile and macOS
+are not yet verified.
 
 ## Profiles
 
@@ -16,10 +18,10 @@ Each project picks a profile, the kind of environment it gets:
 | Profile | What you get | How you use it |
 |---|---|---|
 | `kde` (default) | GPU-accelerated KDE Plasma desktop with Firefox and Chrome, built on [Selkies](https://github.com/selkies-project/docker-selkies-egl-desktop) | Open the printed URL in a browser |
-| `headless` | A plain Ubuntu shell environment for command-line agents | `agentbox shell <project>` |
+| `headless` | A plain Ubuntu shell environment for command-line agents | `podbox shell <project>` |
 
 A profile is a folder under `profiles/` with a `Containerfile` and a
-`profile.conf`; `agentbox profiles` lists them.
+`profile.conf`; `podbox profiles` lists them.
 
 ## Requirements
 
@@ -28,7 +30,7 @@ A profile is a folder under `profiles/` with a `Containerfile` and a
   (`nvidia-ctk cdi list` should show `nvidia.com/gpu=all`)
 - The script runs on the bash 3.2 that ships with macOS
 
-The GPU is detected automatically; set `AGENTBOX_GPU=none` to run without
+The GPU is detected automatically; set `PODBOX_GPU=none` to run without
 one, or to a device name to choose it yourself.
 
 ### macOS (untested)
@@ -48,18 +50,18 @@ Known open questions:
 ## Quick start
 
 ```bash
-./agentbox build                                  # build the base images
-./agentbox tools                                  # list available tools
+./podbox build                                  # build the base images
+./podbox tools                                  # list available tools
 
 # A desktop agent
-./agentbox set studio blender claude-desktop
-./agentbox up studio                              # prints URL and login
+./podbox set studio blender claude-desktop
+./podbox up studio                              # prints URL and login
 
 # A headless agent working on a host folder
-./agentbox set api claude-code
-./agentbox up api ~/code/api --profile headless
-./agentbox shell api                              # interactive shell
-./agentbox shell api claude --version             # or run one command
+./podbox set api claude-code
+./podbox up api ~/code/api --profile headless
+./podbox shell api                              # interactive shell
+./podbox shell api claude --version             # or run one command
 ```
 
 For a desktop, open the printed URL, accept the self-signed certificate,
@@ -70,12 +72,12 @@ don't need `--profile`.
 
 | Command | What it does |
 |---|---|
-| `agentbox ls` | List environments, their profiles and ports |
-| `agentbox shell <project> [cmd...]` | Open a shell or run a command inside one |
-| `agentbox url <project>` | Show how to reach it again |
-| `agentbox stop <project>` | Stop it, keeping everything |
-| `agentbox rm <project>` | Remove the container, keeping the home volume |
-| `agentbox purge <project>` | Delete container, image, home volume and settings |
+| `podbox ls` | List environments, their profiles and ports |
+| `podbox shell <project> [cmd...]` | Open a shell or run a command inside one |
+| `podbox url <project>` | Show how to reach it again |
+| `podbox stop <project>` | Stop it, keeping everything |
+| `podbox rm <project>` | Remove the container, keeping the home volume |
+| `podbox purge <project>` | Delete container, image, home volume and settings |
 
 ## Storage
 
@@ -83,17 +85,17 @@ Each project has a private home volume. To exchange files with the host or
 with other projects, mount folders that live on the host:
 
 ```bash
-./agentbox up alpha --mount assets                 # shared folder "assets"
-./agentbox up beta  --mount assets --mount refs:ro # same folder, plus a read-only one
-./agentbox up gamma --mount ~/Pictures/renders:/data/renders
-./agentbox shares                                  # list shared folders and users
+./podbox up alpha --mount assets                 # shared folder "assets"
+./podbox up beta  --mount assets --mount refs:ro # same folder, plus a read-only one
+./podbox up gamma --mount ~/Pictures/renders:/data/renders
+./podbox shares                                  # list shared folders and users
 ```
 
 `--mount` takes `SRC[:DEST][:ro]` and can be repeated:
 
 | Part | Meaning |
 |---|---|
-| `NAME` | A shared folder at `~/agentbox-shares/NAME` on the host, created on first use, mounted at `/mnt/NAME` |
+| `NAME` | A shared folder at `~/podbox-shares/NAME` on the host, created on first use, mounted at `/mnt/NAME` |
 | `/host/path` | Any existing host folder, mounted at `/mnt/<folder name>` |
 | `:DEST` | Mount at this absolute path inside the container instead |
 | `:ro` | Read-only for this project |
@@ -101,11 +103,11 @@ with other projects, mount folders that live on the host:
 Give the same name or path to several projects to share it. From the host,
 just use the folder: files belong to your own user, because every container
 maps your user onto its `ubuntu` user. Change the shared-folder location
-with `AGENTBOX_SHARES`.
+with `PODBOX_SHARES`.
 
 Nothing coordinates concurrent writes, so two agents editing the same file
 will overwrite each other. Mounts are fixed when a container is created; to
-change them, `agentbox rm <project>` and `up` again.
+change them, `podbox rm <project>` and `up` again.
 
 ## Remote access
 
@@ -113,8 +115,8 @@ Desktop profiles only. `up` takes `--bind` to choose who can reach a desktop, an
 the host port instead of picking a free one:
 
 ```bash
-./agentbox up myproject --bind tailscale
-./agentbox up myproject --bind lan,tailscale --port 31000
+./podbox up myproject --bind tailscale
+./podbox up myproject --bind lan,tailscale --port 31000
 ```
 
 | `--bind` | Reachable from |
@@ -125,9 +127,9 @@ the host port instead of picking a free one:
 | `all` | Every interface: LAN, Tailscale and anything else |
 | an IPv4 address | That address only |
 
-Combine values with commas. Set `AGENTBOX_BIND` to change the default.
+Combine values with commas. Set `PODBOX_BIND` to change the default.
 Both options apply when a container is created; to change them, run
-`agentbox rm <project>` and `up` again. `lan` records the address at that
+`podbox rm <project>` and `up` again. `lan` records the address at that
 moment, so recreate the container if your LAN address changes.
 
 ## Tools
@@ -141,7 +143,7 @@ Each project gets its own image: the base plus the tools you choose.
   `# profiles: kde` comment near the top; `claude-desktop` does.
 
 After changing a project's tools, apply them with
-`agentbox rm <project> && agentbox up <project>`. The home volume carries over.
+`podbox rm <project> && podbox up <project>`. The home volume carries over.
 
 ## Isolation notes
 
@@ -150,7 +152,7 @@ After changing a project's tools, apply them with
 - Anything you mount is writable by that project unless you add `:ro`, and
   a shared folder is a path between otherwise separate projects.
 - The desktop is reachable from this machine only by default, with a
-  generated password stored in `~/.config/agentbox/`. See "Remote access".
+  generated password stored in `~/.config/podbox/`. See "Remote access".
 - Network egress is not restricted.
 - The `headless` profile gives its user passwordless `sudo` inside the
   container so agents can install packages.

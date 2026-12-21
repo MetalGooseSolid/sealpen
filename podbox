@@ -1,30 +1,31 @@
 #!/usr/bin/env bash
-# agentbox - isolated per-project environments for AI agents on rootless Podman.
+# podbox - a simple, opinionated Podman wrapper for sandboxing, built mainly
+# for running AI agents in isolated per-project environments.
 #
-#   agentbox profiles                 list environment profiles
-#   agentbox build [profile...]       build base images (all profiles by default)
-#   agentbox tools                    list available tools
-#   agentbox set <project> [tool...]  choose the tools for a project
-#   agentbox up <project> [dir] [--profile P] [--mount SPEC]... [--bind WHERE] [--port N]
+#   podbox profiles                 list environment profiles
+#   podbox build [profile...]       build base images (all profiles by default)
+#   podbox tools                    list available tools
+#   podbox set <project> [tool...]  choose the tools for a project
+#   podbox up <project> [dir] [--profile P] [--mount SPEC]... [--bind WHERE] [--port N]
 #                                     create or start an environment; optionally
 #                                     bind-mount a host project dir at
 #                                     /home/ubuntu/workspace
-#   agentbox shell <project> [cmd...] open a shell (or run a command) inside it
-#   agentbox url <project>            print how to reach it
-#   agentbox stop <project>           stop it (state is kept)
-#   agentbox rm <project>             remove the container (home volume is kept)
-#   agentbox purge <project>          remove container, image, home volume, settings
-#   agentbox ls                       list environments
-#   agentbox shares                   list shared folders and who mounts them
+#   podbox shell <project> [cmd...] open a shell (or run a command) inside it
+#   podbox url <project>            print how to reach it
+#   podbox stop <project>           stop it (state is kept)
+#   podbox rm <project>             remove the container (home volume is kept)
+#   podbox purge <project>          remove container, image, home volume, settings
+#   podbox ls                       list environments
+#   podbox shares                   list shared folders and who mounts them
 #
-# --profile picks the kind of environment (see `agentbox profiles`):
+# --profile picks the kind of environment (see `podbox profiles`):
 #   kde         a GPU-accelerated KDE Plasma desktop in your browser
-#   headless    no desktop; you and your agents work through `agentbox shell`
+#   headless    no desktop; you and your agents work through `podbox shell`
 # It is remembered per project in ./projects/<project>.profile.
 #
 # --mount gives a project storage that lives on the host, so the host and any
 # number of projects can exchange files through it. SPEC is SRC[:DEST][:ro]:
-#   NAME          a shared folder, kept at $AGENTBOX_SHARES/NAME on the host
+#   NAME          a shared folder, kept at $PODBOX_SHARES/NAME on the host
 #                 and created on first use; appears at /mnt/NAME
 #   /host/path    any existing host folder; appears at /mnt/<folder name>
 #   :DEST         mount it at this absolute path inside the container instead
@@ -40,56 +41,56 @@
 # --port fixes the host port instead of picking a free one.
 #
 # dir, --profile, --mount, --bind and --port are applied when a container is
-# created; to change them, `agentbox rm <project>` then `up` again.
+# created; to change them, `podbox rm <project>` then `up` again.
 #
 # A tool is either a script in ./tools (named without .sh) or apt:<package>.
-# Some tools only make sense on certain profiles; `agentbox tools` says which.
+# Some tools only make sense on certain profiles; `podbox tools` says which.
 # A project's tools are stored one per line in ./projects/<project>.tools,
 # which you can also edit by hand.
 #
 # Environment:
-#   AGENTBOX_PROFILE profile for new projects            (default kde)
-#   AGENTBOX_GPU     device to pass, "auto" or "none"   (default auto)
+#   PODBOX_PROFILE profile for new projects            (default kde)
+#   PODBOX_GPU     device to pass, "auto" or "none"   (default auto)
 #                    auto: nvidia.com/gpu=all when the NVIDIA CDI spec exists
 #                    on Linux; /dev/dri when a macOS podman machine exposes
 #                    one (krunkit / libkrun); otherwise none
-#   AGENTBOX_BIND    default for --bind    (default localhost)
-#   AGENTBOX_SHARES  where shared folders live on the host
-#                                         (default ~/agentbox-shares)
-#   AGENTBOX_USERNS  user namespace mode, or "none"
+#   PODBOX_BIND    default for --bind    (default localhost)
+#   PODBOX_SHARES  where shared folders live on the host
+#                                         (default ~/podbox-shares)
+#   PODBOX_USERNS  user namespace mode, or "none"
 #                                         (default keep-id:uid=1000,gid=1000)
-#   AGENTBOX_SIZE    desktop size, WxH    (default 1920x1080)
+#   PODBOX_SIZE    desktop size, WxH    (default 1920x1080)
 set -euo pipefail
 
-PROFILE="${AGENTBOX_PROFILE:-kde}"
-GPU="${AGENTBOX_GPU:-auto}"
+PROFILE="${PODBOX_PROFILE:-kde}"
+GPU="${PODBOX_GPU:-auto}"
 OS="$(uname -s)"
-SIZE="${AGENTBOX_SIZE:-1920x1080}"
-BIND="${AGENTBOX_BIND:-localhost}"
-SHARES="${AGENTBOX_SHARES:-$HOME/agentbox-shares}"
+SIZE="${PODBOX_SIZE:-1920x1080}"
+BIND="${PODBOX_BIND:-localhost}"
+SHARES="${PODBOX_SHARES:-$HOME/podbox-shares}"
 # Every container maps your host user onto the container's ubuntu user
 # (uid 1000). Files in mounted folders then belong to you on the host, and
 # every project sees the same owner, which is what makes sharing work.
-USERNS="${AGENTBOX_USERNS:-keep-id:uid=1000,gid=1000}"
-STATE="${XDG_CONFIG_HOME:-$HOME/.config}/agentbox"
+USERNS="${PODBOX_USERNS:-keep-id:uid=1000,gid=1000}"
+STATE="${XDG_CONFIG_HOME:-$HOME/.config}/podbox"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-die() { echo "agentbox: $*" >&2; exit 1; }
+die() { echo "podbox: $*" >&2; exit 1; }
 
 need_name() {
-  [[ "${1:-}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "project name required (letters, digits, _ . -)"
+  [[ "${1:-}" =~ ^[a-z0-9][a-z0-9_.-]*$ ]] || die "project name required (lowercase letters, digits, _ . -)"
 }
 
-cname() { echo "agent-$1"; }
-vname() { echo "agent-$1-home"; }
-iname() { echo "localhost/agent-$1:latest"; }
-bname() { echo "localhost/agentbox-$1:latest"; }     # base image of a profile
+cname() { echo "podbox-$1"; }
+vname() { echo "podbox-$1-home"; }
+iname() { echo "localhost/podbox/$1:latest"; }
+bname() { echo "localhost/podbox-base/$1:latest"; }     # base image of a profile
 tfile() { echo "$HERE/projects/$1.tools"; }
 pfile() { echo "$HERE/projects/$1.profile"; }
 
 check_profile() {
   [[ "${1:-}" =~ ^[a-zA-Z0-9_-]+$ && -f "$HERE/profiles/$1/Containerfile" ]] \
-    || die "unknown profile: ${1:-} (see 'agentbox profiles')"
+    || die "unknown profile: ${1:-} (see 'podbox profiles')"
 }
 
 # Read KEY from a profile's profile.conf.
@@ -108,7 +109,7 @@ project_profile() {
 # The profile a container was created with.
 container_profile() {
   local p
-  p="$(podman container inspect -f '{{index .Config.Labels "agentbox.profile"}}' "$(cname "$1")" 2>/dev/null || true)"
+  p="$(podman container inspect -f '{{index .Config.Labels "podbox.profile"}}' "$(cname "$1")" 2>/dev/null || true)"
   [[ -n "$p" && "$p" != "<no value>" ]] || p="$(project_profile "$1")"
   echo "$p"
 }
@@ -126,7 +127,7 @@ password() {
 show_access() {
   local addr host port pw
   if [[ "$(profile_get "$(container_profile "$1")" KIND)" == "headless" ]]; then
-    echo "$1 is running (headless). Open a shell with: agentbox shell $1"
+    echo "$1 is running (headless). Open a shell with: podbox shell $1"
     return
   fi
   pw="$(password "$1")"
@@ -286,7 +287,7 @@ check_tool() {
   case "$1" in
     apt:*) [[ "${1#apt:}" =~ ^[a-z0-9][a-z0-9+.-]*$ ]] || die "bad package name: $1" ;;
     *)     [[ "$1" =~ ^[a-zA-Z0-9_-]+$ && -f "$HERE/tools/$1.sh" ]] \
-             || die "unknown tool: $1 (see 'agentbox tools')" ;;
+             || die "unknown tool: $1 (see 'podbox tools')" ;;
   esac
 }
 
@@ -315,8 +316,8 @@ project_image() {
           only="$(tool_profiles "$t")"
           [[ -z "$only" || " $only " == *" $profile "* ]] \
             || die "tool '$t' needs profile: $only (project $name uses $profile)"
-          echo "COPY tools/$t.sh /tmp/agentbox-tools/$t.sh"
-          echo "RUN bash /tmp/agentbox-tools/$t.sh" ;;
+          echo "COPY tools/$t.sh /tmp/podbox-tools/$t.sh"
+          echo "RUN bash /tmp/podbox-tools/$t.sh" ;;
       esac
     done <<< "$tools"
     echo "USER 1000"
@@ -367,7 +368,7 @@ cmd_set() {
   printf '%s\n' "$@" | grep -v '^$' > "$(tfile "$name")" || true
   echo "tools for $name: ${*:-(none)}"
   if podman container exists "$(cname "$name")"; then
-    echo "to apply: agentbox rm $name && agentbox up $name [options]"
+    echo "to apply: podbox rm $name && podbox up $name [options]"
   fi
 }
 
@@ -402,11 +403,11 @@ cmd_up() {
     image="$(project_image "$name" "$profile")"
     if [[ "$(podman container inspect -f '{{.Image}}' "$c")" != "$(podman image inspect -f '{{.Id}}' "$image")" ]]; then
       echo "note: the image for $name has changed; to apply it run:" >&2
-      echo "      agentbox rm $name && agentbox up $name [options]" >&2
+      echo "      podbox rm $name && podbox up $name [options]" >&2
     fi
     if (( opts )); then
       echo "note: $name already exists, so its creation options were ignored;" >&2
-      echo "      to apply them run: agentbox rm $name, then this command again" >&2
+      echo "      to apply them run: podbox rm $name, then this command again" >&2
     fi
     podman start "$c" >/dev/null
     show_access "$name"
@@ -427,8 +428,8 @@ cmd_up() {
 
   local args=(
     -d --name "$c"
-    --label agentbox=1
-    --label "agentbox.profile=$profile"
+    --label podbox=1
+    --label "podbox.profile=$profile"
     -e "TZ=$(host_tz)"
     -v "$(vname "$name"):/home/ubuntu"
   )
@@ -489,7 +490,7 @@ cmd_url()   { need_name "${1:-}"; show_access "$1"; }
 cmd_shell() {
   need_name "${1:-}"
   local c tty=-i; c="$(cname "$1")"; shift
-  podman container exists "$c" || die "no such environment; create it with: agentbox up ${c#agent-}"
+  podman container exists "$c" || die "no such environment; create it with: podbox up ${c#podbox-}"
   podman start "$c" >/dev/null
   [[ -t 0 && -t 1 ]] && tty=-it
   if (( $# )); then
@@ -513,17 +514,17 @@ cmd_shares() {
   for d in "$SHARES"/*/; do
     [[ -d "$d" ]] || continue
     d="${d%/}"; n="$(basename "$d")"
-    users="$(podman ps -a --filter label=agentbox=1 --filter "volume=$d" --format '{{.Names}}' \
-             | sed 's/^agent-//' | paste -sd, -)"
+    users="$(podman ps -a --filter label=podbox=1 --filter "volume=$d" --format '{{.Names}}' \
+             | sed 's/^podbox-//' | paste -sd, -)"
     printf '%-20s %-40s %s\n' "$n" "$d" "${users:-(unused)}"
   done
 }
 cmd_ls() {
-  podman ps -a --filter label=agentbox=1 \
-    --format 'table {{.Names}}\t{{index .Labels "agentbox.profile"}}\t{{.Status}}\t{{.Ports}}'
+  podman ps -a --filter label=podbox=1 \
+    --format 'table {{.Names}}\t{{index .Labels "podbox.profile"}}\t{{.Status}}\t{{.Ports}}'
 }
 
 case "${1:-}" in
   profiles|build|tools|set|up|shell|shares|url|stop|rm|purge|ls) c="$1"; shift; "cmd_$c" "$@" ;;
-  *) sed -n '2,61p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,62p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

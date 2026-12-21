@@ -1,5 +1,5 @@
 # headless profile: no desktop, just a shell environment for CLI agents.
-# Per-project tools are layered on top by `agentbox`; see tools/.
+# Per-project tools are layered on top by `podbox`; see tools/.
 FROM docker.io/library/ubuntu:26.04
 
 ENV LANG=C.UTF-8
@@ -15,5 +15,5 @@ RUN apt-get update && \
 
 USER 1000
 WORKDIR /home/ubuntu
-# Stay alive; work happens through `agentbox shell`.
+# Stay alive; work happens through `podbox shell`.
 CMD ["sleep", "infinity"]
