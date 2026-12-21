@@ -4,13 +4,23 @@
 #   agentbox build                    build the shared base image from ./Containerfile
 #   agentbox tools                    list available tools
 #   agentbox set <project> [tool...]  choose the tools for a project
-#   agentbox up <project> [dir]       create or start a desktop; optionally bind-mount
+#   agentbox up <project> [dir] [--bind WHERE] [--port N]
+#                                     create or start a desktop; optionally bind-mount
 #                                     a host project dir at /home/ubuntu/workspace
 #   agentbox url <project>            print the URL and login
 #   agentbox stop <project>           stop the desktop (state is kept)
 #   agentbox rm <project>             remove the container (home volume is kept)
 #   agentbox purge <project>          remove container, image, home volume, settings
 #   agentbox ls                       list desktops
+#
+# --bind chooses who can reach the desktop. WHERE is one of, or a comma list of:
+#   localhost   this machine only (default)
+#   lan         this machine's address on the local network
+#   tailscale   this machine's Tailscale address
+#   all         every interface (LAN, Tailscale and anything else)
+#   <IPv4>      a specific address
+# --port fixes the host port instead of picking a free one. Both are applied
+# when a container is created; to change them, `agentbox rm` then `up` again.
 #
 # A tool is either a script in ./tools (named without .sh) or apt:<package>.
 # A project's tools are stored one per line in ./projects/<project>.tools,
@@ -19,16 +29,14 @@
 # Environment:
 #   AGENTBOX_BASE    base image           (default localhost/agent-desktop:latest)
 #   AGENTBOX_GPU     CDI device or "none" (default nvidia.com/gpu=all)
-#   AGENTBOX_BIND    host address to listen on (default 127.0.0.1); use a
-#                    LAN or Tailscale IP, or 0.0.0.0 for all interfaces.
-#                    Applied when a container is created.
+#   AGENTBOX_BIND    default for --bind    (default localhost)
 #   AGENTBOX_SIZE    WxH                  (default 1920x1080)
 set -euo pipefail
 
 BASE="${AGENTBOX_BASE:-localhost/agent-desktop:latest}"
 GPU="${AGENTBOX_GPU:-nvidia.com/gpu=all}"
 SIZE="${AGENTBOX_SIZE:-1920x1080}"
-BIND="${AGENTBOX_BIND:-127.0.0.1}"
+BIND="${AGENTBOX_BIND:-localhost}"
 STATE="${XDG_CONFIG_HOME:-$HOME/.config}/agentbox"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -53,14 +61,53 @@ password() {
 }
 
 show_url() {
-  local addr host port
-  addr="$(podman port "$(cname "$1")" 8080/tcp | head -n1)"
-  host="${addr%:*}"; port="${addr##*:}"
-  case "$host" in
-    127.0.0.1) host=localhost ;;
-    0.0.0.0|"") host="$(hostname)" ;;   # listening on every interface
+  local addr host port pw
+  pw="$(password "$1")"
+  podman port "$(cname "$1")" 8080/tcp | while read -r addr; do
+    host="${addr%:*}"; port="${addr##*:}"
+    case "$host" in
+      127.0.0.1) host=localhost ;;
+      0.0.0.0|"") host="$(hostname)" ;;   # listening on every interface
+    esac
+    echo "https://${host}:${port}"
+  done
+  echo "user: ubuntu   password: $pw"
+}
+
+# Turn one --bind word into an IPv4 address.
+resolve_bind() {
+  local ip dev
+  case "$1" in
+    localhost) echo 127.0.0.1 ;;
+    all)       echo 0.0.0.0 ;;
+    tailscale)
+      ip="$(tailscale ip -4 2>/dev/null | head -n1)" || true
+      [[ -n "$ip" ]] || die "--bind tailscale: could not get an address from 'tailscale ip -4'"
+      echo "$ip" ;;
+    lan)
+      # The interface holding the main default route; a Tailscale exit node
+      # does not change this.
+      dev="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+      [[ -n "$dev" ]] && ip="$(ip -4 -o addr show dev "$dev" scope global | awk '{split($4,a,"/"); print a[1]; exit}')"
+      [[ -n "${ip:-}" ]] || die "--bind lan: could not find this machine's LAN address"
+      echo "$ip" ;;
+    *)
+      [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] \
+        || die "--bind: expected localhost, lan, tailscale, all or an IPv4 address, got '$1'"
+      echo "$1" ;;
   esac
-  echo "https://${host}:${port}   user: ubuntu   password: $(password "$1")"
+}
+
+# Pick a host port nothing is listening on.
+free_port() {
+  local p i
+  for i in {1..50}; do
+    p=$(( 20000 + (RANDOM * 32768 + RANDOM) % 40000 ))
+    if ! command -v ss >/dev/null || [[ -z "$(ss -Htln "sport = :$p" 2>/dev/null)" ]]; then
+      echo "$p"; return
+    fi
+  done
+  die "could not find a free port"
 }
 
 # Print a project's tools, sorted so projects with the same set share layers.
@@ -138,8 +185,21 @@ cmd_set() {
 }
 
 cmd_up() {
-  need_name "${1:-}"
-  local name="$1" dir="${2:-}" c image
+  local name="" dir="" bind="$BIND" port="" c image
+  while (( $# )); do
+    case "$1" in
+      --bind)   bind="${2:-}"; shift 2 || die "--bind needs a value" ;;
+      --bind=*) bind="${1#*=}"; shift ;;
+      --port)   port="${2:-}"; shift 2 || die "--port needs a value" ;;
+      --port=*) port="${1#*=}"; shift ;;
+      -*)       die "unknown option: $1" ;;
+      *)        if [[ -z "$name" ]]; then name="$1"
+                elif [[ -z "$dir" ]]; then dir="$1"
+                else die "unexpected argument: $1"; fi
+                shift ;;
+    esac
+  done
+  need_name "$name"
   c="$(cname "$name")"
 
   ensure_base
@@ -155,6 +215,10 @@ cmd_up() {
     return
   fi
 
+  [[ -z "$port" ]] && port="$(free_port)"
+  [[ "$port" =~ ^[0-9]+$ ]] && (( port >= 1024 && port <= 65535 )) \
+    || die "--port must be a number from 1024 to 65535"
+
   local args=(
     -d --name "$c"
     --label agentbox=1
@@ -162,11 +226,21 @@ cmd_up() {
     -e "TZ=${TZ:-$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)}"
     -e "PASSWD=$(password "$name")"
     -e "DISPLAY_SIZEW=${SIZE%x*}" -e "DISPLAY_SIZEH=${SIZE#*x}"
-    # Loopback unless AGENTBOX_BIND says otherwise; host port chosen by
-    # Podman; see `agentbox url`.
-    -p "$BIND::8080"
     -v "$(vname "$name"):/home/ubuntu"
   )
+
+  # One published port per --bind address, all on the same host port.
+  local words w ip seen=" "
+  IFS=, read -ra words <<< "$bind"
+  (( ${#words[@]} )) || die "--bind needs a value"
+  for w in "${words[@]}"; do
+    ip="$(resolve_bind "$w")"
+    [[ "$seen" == *" $ip "* ]] && continue
+    seen+="$ip "
+    args+=(-p "$ip:$port:8080")
+  done
+  [[ "$seen" == *" 0.0.0.0 "* && "$seen" != " 0.0.0.0 " ]] \
+    && die "--bind all already covers every address; use it on its own"
 
   [[ "$GPU" != "none" ]] && args+=(--device "$GPU")
 
@@ -199,5 +273,5 @@ cmd_ls() {
 
 case "${1:-}" in
   build|tools|set|up|url|stop|rm|purge|ls) c="$1"; shift; "cmd_$c" "$@" ;;
-  *) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

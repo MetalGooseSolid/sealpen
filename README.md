@@ -36,6 +36,29 @@ Open the printed URL, accept the self-signed certificate, and log in.
 | `agentbox rm <project>` | Remove the container, keeping the home volume |
 | `agentbox purge <project>` | Delete container, image, home volume and settings |
 
+## Remote access
+
+`up` takes `--bind` to choose who can reach a desktop, and `--port` to fix
+the host port instead of picking a free one:
+
+```bash
+./agentbox up myproject --bind tailscale
+./agentbox up myproject --bind lan,tailscale --port 31000
+```
+
+| `--bind` | Reachable from |
+|---|---|
+| `localhost` | This machine only (default) |
+| `lan` | The local network, via this machine's LAN address |
+| `tailscale` | Your tailnet, via this machine's Tailscale address |
+| `all` | Every interface: LAN, Tailscale and anything else |
+| an IPv4 address | That address only |
+
+Combine values with commas. Set `AGENTBOX_BIND` to change the default.
+Both options apply when a container is created; to change them, run
+`agentbox rm <project>` and `up` again. `lan` records the address at that
+moment, so recreate the container if your LAN address changes.
+
 ## Tools
 
 Each project gets its own image: the base plus the tools you choose.
@@ -51,10 +74,7 @@ After changing a project's tools, apply them with
 
 - Each project has its own container and home volume; nothing from your
   host home is mounted unless you pass a folder to `up`.
-- The desktop port is bound to loopback by default, with a generated
-  password stored in `~/.config/agentbox/`. To reach a desktop from another
-  device, set `AGENTBOX_BIND` to a LAN or Tailscale address (or `0.0.0.0`
-  for every interface) when creating it, for example
-  `AGENTBOX_BIND=100.x.y.z ./agentbox up myproject`.
+- The desktop is reachable from this machine only by default, with a
+  generated password stored in `~/.config/agentbox/`. See "Remote access".
 - Network egress is not restricted.
 - Sharing the GPU gives the container access to the host's NVIDIA driver.
