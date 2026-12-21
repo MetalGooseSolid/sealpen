@@ -7,9 +7,11 @@ sealpen gives each project its own isolated environment on rootless Podman,
 either a GPU-accelerated desktop or a headless shell, with one command each
 to create it, enter it, share storage with it, and tear it down.
 
-Status: early. Headless environments, tools, GPU pass-through and shared
-storage have been verified on a Linux host; the desktop profile and macOS
-are not yet verified.
+Status: early. Verified on a Linux host (CachyOS, rootless Podman 6, NVIDIA
+via CDI): both profiles, tools, shared storage, remote access, and
+GPU-accelerated GLX in the desktop. Known gap: applications that use EGL
+instead of GLX still render in software on the desktop profile. macOS is
+not yet verified.
 
 ## Profiles
 
