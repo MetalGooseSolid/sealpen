@@ -4,14 +4,24 @@
 #   agentbox build                    build the shared base image from ./Containerfile
 #   agentbox tools                    list available tools
 #   agentbox set <project> [tool...]  choose the tools for a project
-#   agentbox up <project> [dir] [--bind WHERE] [--port N]
+#   agentbox up <project> [dir] [--mount SPEC]... [--bind WHERE] [--port N]
 #                                     create or start a desktop; optionally bind-mount
 #                                     a host project dir at /home/ubuntu/workspace
+#   agentbox shares                   list shared folders and who mounts them
 #   agentbox url <project>            print the URL and login
 #   agentbox stop <project>           stop the desktop (state is kept)
 #   agentbox rm <project>             remove the container (home volume is kept)
 #   agentbox purge <project>          remove container, image, home volume, settings
 #   agentbox ls                       list desktops
+#
+# --mount gives a project storage that lives on the host, so the host and any
+# number of projects can exchange files through it. SPEC is SRC[:DEST][:ro]:
+#   NAME          a shared folder, kept at $AGENTBOX_SHARES/NAME on the host
+#                 and created on first use; appears at /mnt/NAME
+#   /host/path    any existing host folder; appears at /mnt/<folder name>
+#   :DEST         mount it at this absolute path inside the container instead
+#   :ro           read-only for this project
+# Give the same NAME or path to several projects to share it between them.
 #
 # --bind chooses who can reach the desktop. WHERE is one of, or a comma list of:
 #   localhost   this machine only (default)
@@ -19,8 +29,10 @@
 #   tailscale   this machine's Tailscale address
 #   all         every interface (LAN, Tailscale and anything else)
 #   <IPv4>      a specific address
-# --port fixes the host port instead of picking a free one. Both are applied
-# when a container is created; to change them, `agentbox rm` then `up` again.
+# --port fixes the host port instead of picking a free one.
+#
+# dir, --mount, --bind and --port are applied when a container is created; to
+# change them, `agentbox rm <project>` then `up` again with the new options.
 #
 # A tool is either a script in ./tools (named without .sh) or apt:<package>.
 # A project's tools are stored one per line in ./projects/<project>.tools,
@@ -28,15 +40,28 @@
 #
 # Environment:
 #   AGENTBOX_BASE    base image           (default localhost/agent-desktop:latest)
-#   AGENTBOX_GPU     CDI device or "none" (default nvidia.com/gpu=all)
+#   AGENTBOX_GPU     device to pass, "auto" or "none"   (default auto)
+#                    auto: nvidia.com/gpu=all when the NVIDIA CDI spec exists
+#                    on Linux; /dev/dri when a macOS podman machine exposes
+#                    one (krunkit / libkrun); otherwise none
 #   AGENTBOX_BIND    default for --bind    (default localhost)
+#   AGENTBOX_SHARES  where shared folders live on the host
+#                                         (default ~/agentbox-shares)
+#   AGENTBOX_USERNS  user namespace mode, or "none"
+#                                         (default keep-id:uid=1000,gid=1000)
 #   AGENTBOX_SIZE    WxH                  (default 1920x1080)
 set -euo pipefail
 
 BASE="${AGENTBOX_BASE:-localhost/agent-desktop:latest}"
-GPU="${AGENTBOX_GPU:-nvidia.com/gpu=all}"
+GPU="${AGENTBOX_GPU:-auto}"
+OS="$(uname -s)"
 SIZE="${AGENTBOX_SIZE:-1920x1080}"
 BIND="${AGENTBOX_BIND:-localhost}"
+SHARES="${AGENTBOX_SHARES:-$HOME/agentbox-shares}"
+# Every container maps your host user onto the container's ubuntu user
+# (uid 1000). Files in mounted folders then belong to you on the host, and
+# every project sees the same owner, which is what makes sharing work.
+USERNS="${AGENTBOX_USERNS:-keep-id:uid=1000,gid=1000}"
 STATE="${XDG_CONFIG_HOME:-$HOME/.config}/agentbox"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -74,22 +99,81 @@ show_url() {
   echo "user: ubuntu   password: $pw"
 }
 
+# Absolute path of an existing directory, without needing realpath(1).
+abspath() { (cd "$1" && pwd -P); }
+
+# The host's time zone name, e.g. America/Denver.
+host_tz() {
+  local l
+  if [[ -n "${TZ:-}" ]]; then echo "$TZ"; return; fi
+  l="$(readlink /etc/localtime 2>/dev/null || true)"
+  if [[ "$l" == *zoneinfo/* ]]; then echo "${l##*zoneinfo/}"; else echo UTC; fi
+}
+
+# Which GPU device to hand to the container, or "none".
+gpu_device() {
+  if [[ "$GPU" != "auto" ]]; then echo "$GPU"; return; fi
+  if [[ "$OS" == "Darwin" ]]; then
+    # Containers run in the podman machine VM; krunkit gives it a /dev/dri.
+    if podman machine ssh 'test -e /dev/dri/renderD128' >/dev/null 2>&1; then
+      echo /dev/dri; return
+    fi
+  elif command -v nvidia-ctk >/dev/null \
+       && nvidia-ctk cdi list 2>/dev/null | grep -q 'nvidia.com/gpu=all'; then
+    echo nvidia.com/gpu=all; return
+  fi
+  echo none
+}
+
+# Whether bind mounts need an SELinux label. Never on macOS, where host
+# folders reach the VM over virtiofs and cannot be relabelled.
+needs_label() {
+  [[ "$OS" == "Linux" ]] && command -v selinuxenabled >/dev/null && selinuxenabled
+}
+
+tailscale_cmd() {
+  if command -v tailscale >/dev/null; then echo tailscale
+  elif [[ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]]; then
+    echo /Applications/Tailscale.app/Contents/MacOS/Tailscale
+  fi
+}
+
+# This machine's address on the local network.
+lan_ip() {
+  local dev
+  if [[ "$OS" == "Darwin" ]]; then
+    dev="$(route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}')"
+    [[ -n "$dev" ]] && ipconfig getifaddr "$dev" 2>/dev/null
+  else
+    # The interface holding the main default route; a Tailscale exit node
+    # does not change this.
+    dev="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+    [[ -n "$dev" ]] && ip -4 -o addr show dev "$dev" scope global | awk '{split($4,a,"/"); print a[1]; exit}'
+  fi
+}
+
+port_in_use() {
+  if command -v ss >/dev/null; then
+    [[ -n "$(ss -Htln "sport = :$1" 2>/dev/null)" ]]
+  else
+    (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+  fi
+}
+
 # Turn one --bind word into an IPv4 address.
 resolve_bind() {
-  local ip dev
+  local ip="" ts
   case "$1" in
     localhost) echo 127.0.0.1 ;;
     all)       echo 0.0.0.0 ;;
     tailscale)
-      ip="$(tailscale ip -4 2>/dev/null | head -n1)" || true
-      [[ -n "$ip" ]] || die "--bind tailscale: could not get an address from 'tailscale ip -4'"
+      ts="$(tailscale_cmd)"
+      [[ -n "$ts" ]] && ip="$("$ts" ip -4 2>/dev/null | head -n1)" || true
+      [[ -n "${ip:-}" ]] || die "--bind tailscale: could not get an address from 'tailscale ip -4'"
       echo "$ip" ;;
     lan)
-      # The interface holding the main default route; a Tailscale exit node
-      # does not change this.
-      dev="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')"
-      [[ -n "$dev" ]] && ip="$(ip -4 -o addr show dev "$dev" scope global | awk '{split($4,a,"/"); print a[1]; exit}')"
-      [[ -n "${ip:-}" ]] || die "--bind lan: could not find this machine's LAN address"
+      ip="$(lan_ip || true)"
+      [[ -n "$ip" ]] || die "--bind lan: could not find this machine's LAN address"
       echo "$ip" ;;
     *)
       [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] \
@@ -98,14 +182,48 @@ resolve_bind() {
   esac
 }
 
+# Turn one --mount SPEC into a podman -v argument. Creates shared folders.
+resolve_mount() {
+  local spec="$1" src dest="" opt="" rest host
+  src="${spec%%:*}"; rest=""
+  [[ "$spec" == *:* ]] && rest="${spec#*:}"
+  [[ -n "$src" ]] || die "--mount: missing source in '$spec'"
+
+  # What follows the source is DEST, ro, or DEST:ro.
+  case "$rest" in
+    "")    ;;
+    ro)    opt=ro ;;
+    *:ro)  dest="${rest%:ro}"; opt=ro ;;
+    *)     dest="$rest" ;;
+  esac
+
+  if [[ "$src" == */* || "$src" == "." || "$src" == ".." ]]; then
+    [[ -d "$src" ]] || die "--mount: not a directory: $src"
+    host="$(abspath "$src")"
+  else
+    [[ "$src" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] \
+      || die "--mount: bad shared folder name '$src' (letters, digits, _ . -)"
+    host="$SHARES/$src"
+    mkdir -p "$host"
+  fi
+
+  [[ -n "$dest" ]] || dest="/mnt/$(basename "$host")"
+  [[ "$dest" == /* && "$dest" != *[:,]* ]] \
+    || die "--mount: destination must be an absolute path without ':' or ',': $dest"
+  [[ "$host" != *[:,]* ]] \
+    || die "--mount: host paths containing ':' or ',' are not supported: $host"
+
+  # z: shared SELinux label, so several containers can use the folder.
+  needs_label && opt="z${opt:+,$opt}"
+  echo "$host:$dest${opt:+:$opt}"
+}
+
 # Pick a host port nothing is listening on.
 free_port() {
   local p i
   for i in {1..50}; do
     p=$(( 20000 + (RANDOM * 32768 + RANDOM) % 40000 ))
-    if ! command -v ss >/dev/null || [[ -z "$(ss -Htln "sport = :$p" 2>/dev/null)" ]]; then
-      echo "$p"; return
-    fi
+    if ! port_in_use "$p"; then echo "$p"; return; fi
   done
   die "could not find a free port"
 }
@@ -114,7 +232,7 @@ free_port() {
 project_tools() {
   local f; f="$(tfile "$1")"
   [[ -f "$f" ]] || return 0
-  grep -v '^[[:space:]]*\(#\|$\)' "$f" | tr -d '[:blank:]' | sort -u
+  grep -Ev '^[[:space:]]*(#|$)' "$f" | tr -d '[:blank:]' | sort -u
 }
 
 check_tool() {
@@ -180,21 +298,26 @@ cmd_set() {
   printf '%s\n' "$@" | grep -v '^$' > "$(tfile "$name")" || true
   echo "tools for $name: ${*:-(none)}"
   if podman container exists "$(cname "$name")"; then
-    echo "to apply: agentbox rm $name && agentbox up $name [dir]"
+    echo "to apply: agentbox rm $name && agentbox up $name [options]"
   fi
 }
 
 cmd_up() {
-  local name="" dir="" bind="$BIND" port="" c image
+  local name="" dir="" bind="$BIND" port="" c image opts=0
+  local -a mounts=()
   while (( $# )); do
+    [[ "$1" == --* ]] && opts=1
     case "$1" in
+      --mount)   [[ -n "${2:-}" ]] || die "--mount needs a value"
+                 mounts+=("$2"); shift 2 ;;
+      --mount=*) mounts+=("${1#*=}"); shift ;;
       --bind)   bind="${2:-}"; shift 2 || die "--bind needs a value" ;;
       --bind=*) bind="${1#*=}"; shift ;;
       --port)   port="${2:-}"; shift 2 || die "--port needs a value" ;;
       --port=*) port="${1#*=}"; shift ;;
       -*)       die "unknown option: $1" ;;
       *)        if [[ -z "$name" ]]; then name="$1"
-                elif [[ -z "$dir" ]]; then dir="$1"
+                elif [[ -z "$dir" ]]; then dir="$1"; opts=1
                 else die "unexpected argument: $1"; fi
                 shift ;;
     esac
@@ -208,7 +331,11 @@ cmd_up() {
   if podman container exists "$c"; then
     if [[ "$(podman container inspect -f '{{.Image}}' "$c")" != "$(podman image inspect -f '{{.Id}}' "$image")" ]]; then
       echo "note: the image for $name has changed; to apply it run:" >&2
-      echo "      agentbox rm $name && agentbox up $name [dir]" >&2
+      echo "      agentbox rm $name && agentbox up $name [options]" >&2
+    fi
+    if (( opts )); then
+      echo "note: $name already exists, so dir, --mount, --bind and --port were ignored;" >&2
+      echo "      to apply them run: agentbox rm $name, then this command again" >&2
     fi
     podman start "$c" >/dev/null
     show_url "$name"
@@ -223,7 +350,7 @@ cmd_up() {
     -d --name "$c"
     --label agentbox=1
     --shm-size=2g
-    -e "TZ=${TZ:-$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)}"
+    -e "TZ=$(host_tz)"
     -e "PASSWD=$(password "$name")"
     -e "DISPLAY_SIZEW=${SIZE%x*}" -e "DISPLAY_SIZEH=${SIZE#*x}"
     -v "$(vname "$name"):/home/ubuntu"
@@ -242,15 +369,23 @@ cmd_up() {
   [[ "$seen" == *" 0.0.0.0 "* && "$seen" != " 0.0.0.0 " ]] \
     && die "--bind all already covers every address; use it on its own"
 
-  [[ "$GPU" != "none" ]] && args+=(--device "$GPU")
+  local gpu; gpu="$(gpu_device)"
+  [[ "$gpu" != "none" ]] && args+=(--device "$gpu")
 
+  [[ "$USERNS" != "none" ]] && args+=(--userns="$USERNS")
+
+  local m v d dests=" "
   if [[ -n "$dir" ]]; then
     [[ -d "$dir" ]] || die "not a directory: $dir"
-    # Map your host user onto the container's ubuntu user (uid 1000) so files
-    # in the bind mount keep sane ownership on the host.
-    args+=(--userns=keep-id:uid=1000,gid=1000
-           -v "$(realpath "$dir"):/home/ubuntu/workspace:Z")
+    mounts=("$dir:/home/ubuntu/workspace" ${mounts[@]+"${mounts[@]}"})
   fi
+  for m in ${mounts[@]+"${mounts[@]}"}; do
+    v="$(resolve_mount "$m")"
+    d="${v#*:}"; d="${d%%:*}"
+    [[ "$dests" == *" $d "* ]] && die "--mount: two mounts want the same destination: $d"
+    dests+="$d "
+    args+=(-v "$v")
+  done
 
   podman run "${args[@]}" "$image" >/dev/null
   show_url "$name"
@@ -266,12 +401,23 @@ cmd_purge() {
   podman rmi --force --ignore "$(iname "$1")" 2>/dev/null || true
   rm -f "$STATE/$1.passwd" "$STATE/$1.Containerfile" "$(tfile "$1")"
 }
+cmd_shares() {
+  local d n users
+  [[ -d "$SHARES" ]] || { echo "no shared folders yet ($SHARES)"; return; }
+  for d in "$SHARES"/*/; do
+    [[ -d "$d" ]] || continue
+    d="${d%/}"; n="$(basename "$d")"
+    users="$(podman ps -a --filter label=agentbox=1 --filter "volume=$d" --format '{{.Names}}' \
+             | sed 's/^agent-//' | paste -sd, -)"
+    printf '%-20s %-40s %s\n' "$n" "$d" "${users:-(unused)}"
+  done
+}
 cmd_ls() {
   podman ps -a --filter label=agentbox=1 \
     --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
 }
 
 case "${1:-}" in
-  build|tools|set|up|url|stop|rm|purge|ls) c="$1"; shift; "cmd_$c" "$@" ;;
-  *) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  build|tools|set|up|shares|url|stop|rm|purge|ls) c="$1"; shift; "cmd_$c" "$@" ;;
+  *) sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
