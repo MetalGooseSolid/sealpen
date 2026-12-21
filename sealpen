@@ -466,6 +466,14 @@ cmd_up() {
 
   local gpu; gpu="$(gpu_device)"
   [[ "$gpu" != "none" ]] && args+=(--device "$gpu")
+  if [[ "$gpu" == nvidia.com/* ]]; then
+    # CDI injects NVIDIA's GBM plugin at the *host's* library path, which an
+    # Ubuntu container's libgbm does not search when the host is laid out
+    # differently (Arch: /usr/lib/gbm, Fedora: /usr/lib64/gbm). Without it,
+    # buffer allocation fails and desktops fall back to software OpenGL.
+    # Listing the container's own directories first keeps Mesa's backend found.
+    args+=(-e "GBM_BACKENDS_PATH=/usr/lib/x86_64-linux-gnu/gbm:/usr/lib/aarch64-linux-gnu/gbm:/usr/lib/gbm:/usr/lib64/gbm")
+  fi
 
   [[ "$USERNS" != "none" ]] && args+=(--userns="$USERNS")
 
