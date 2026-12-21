@@ -51,7 +51,10 @@ After changing a project's tools, apply them with
 
 - Each project has its own container and home volume; nothing from your
   host home is mounted unless you pass a folder to `up`.
-- The desktop port is bound to loopback only, with a generated password
-  stored in `~/.config/agentbox/`.
+- The desktop port is bound to loopback by default, with a generated
+  password stored in `~/.config/agentbox/`. To reach a desktop from another
+  device, set `AGENTBOX_BIND` to a LAN or Tailscale address (or `0.0.0.0`
+  for every interface) when creating it, for example
+  `AGENTBOX_BIND=100.x.y.z ./agentbox up myproject`.
 - Network egress is not restricted.
 - Sharing the GPU gives the container access to the host's NVIDIA driver.

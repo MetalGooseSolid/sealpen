@@ -19,12 +19,16 @@
 # Environment:
 #   AGENTBOX_BASE    base image           (default localhost/agent-desktop:latest)
 #   AGENTBOX_GPU     CDI device or "none" (default nvidia.com/gpu=all)
+#   AGENTBOX_BIND    host address to listen on (default 127.0.0.1); use a
+#                    LAN or Tailscale IP, or 0.0.0.0 for all interfaces.
+#                    Applied when a container is created.
 #   AGENTBOX_SIZE    WxH                  (default 1920x1080)
 set -euo pipefail
 
 BASE="${AGENTBOX_BASE:-localhost/agent-desktop:latest}"
 GPU="${AGENTBOX_GPU:-nvidia.com/gpu=all}"
 SIZE="${AGENTBOX_SIZE:-1920x1080}"
+BIND="${AGENTBOX_BIND:-127.0.0.1}"
 STATE="${XDG_CONFIG_HOME:-$HOME/.config}/agentbox"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -49,9 +53,14 @@ password() {
 }
 
 show_url() {
-  local port
-  port="$(podman port "$(cname "$1")" 8080/tcp | head -n1 | sed 's/.*://')"
-  echo "https://localhost:${port}   user: ubuntu   password: $(password "$1")"
+  local addr host port
+  addr="$(podman port "$(cname "$1")" 8080/tcp | head -n1)"
+  host="${addr%:*}"; port="${addr##*:}"
+  case "$host" in
+    127.0.0.1) host=localhost ;;
+    0.0.0.0|"") host="$(hostname)" ;;   # listening on every interface
+  esac
+  echo "https://${host}:${port}   user: ubuntu   password: $(password "$1")"
 }
 
 # Print a project's tools, sorted so projects with the same set share layers.
@@ -153,8 +162,9 @@ cmd_up() {
     -e "TZ=${TZ:-$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)}"
     -e "PASSWD=$(password "$name")"
     -e "DISPLAY_SIZEW=${SIZE%x*}" -e "DISPLAY_SIZEH=${SIZE#*x}"
-    # Loopback only, host port chosen by Podman; see `agentbox url`.
-    -p 127.0.0.1::8080
+    # Loopback unless AGENTBOX_BIND says otherwise; host port chosen by
+    # Podman; see `agentbox url`.
+    -p "$BIND::8080"
     -v "$(vname "$name"):/home/ubuntu"
   )
 
@@ -189,5 +199,5 @@ cmd_ls() {
 
 case "${1:-}" in
   build|tools|set|up|url|stop|rm|purge|ls) c="$1"; shift; "cmd_$c" "$@" ;;
-  *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
