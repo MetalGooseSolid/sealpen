@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Claude Desktop (Linux beta) from Anthropic's apt repository.
+# profiles: kde
 # Steps follow https://code.claude.com/docs/en/desktop-linux
 set -euo pipefail
 key=/usr/share/keyrings/claude-desktop-archive-keyring.asc

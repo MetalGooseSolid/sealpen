@@ -3,10 +3,23 @@
 Isolated per-project environments for AI agents on rootless Podman, with
 options for desktop environments and GPU acceleration.
 
-Status: early and untested. Today it supports one environment type, a
-GPU-accelerated KDE Plasma desktop streamed to your browser, built on
-[Selkies](https://github.com/selkies-project/docker-selkies-egl-desktop).
-Headless environments and other desktops are planned.
+agentbox is a thin control layer over Podman: one command to create, enter,
+share storage between, and tear down per-project environments for agents.
+
+Status: early. The script logic is tested against stand-ins; real-host
+testing is in progress.
+
+## Profiles
+
+Each project picks a profile, the kind of environment it gets:
+
+| Profile | What you get | How you use it |
+|---|---|---|
+| `kde` (default) | GPU-accelerated KDE Plasma desktop with Firefox and Chrome, built on [Selkies](https://github.com/selkies-project/docker-selkies-egl-desktop) | Open the printed URL in a browser |
+| `headless` | A plain Ubuntu shell environment for command-line agents | `agentbox shell <project>` |
+
+A profile is a folder under `profiles/` with a `Containerfile` and a
+`profile.conf`; `agentbox profiles` lists them.
 
 ## Requirements
 
@@ -35,21 +48,31 @@ Known open questions:
 ## Quick start
 
 ```bash
-./agentbox build                                  # build the shared base image
+./agentbox build                                  # build the base images
 ./agentbox tools                                  # list available tools
-./agentbox set myproject blender claude-desktop   # choose tools for a project
-./agentbox up myproject                           # start it; prints URL and login
-./agentbox up myproject ~/code/myproject          # same, sharing a host folder
+
+# A desktop agent
+./agentbox set studio blender claude-desktop
+./agentbox up studio                              # prints URL and login
+
+# A headless agent working on a host folder
+./agentbox set api claude-code
+./agentbox up api ~/code/api --profile headless
+./agentbox shell api                              # interactive shell
+./agentbox shell api claude --version             # or run one command
 ```
 
-Open the printed URL, accept the self-signed certificate, and log in.
+For a desktop, open the printed URL, accept the self-signed certificate,
+and log in. The profile is remembered per project, so later `up` calls
+don't need `--profile`.
 
 ## Managing environments
 
 | Command | What it does |
 |---|---|
-| `agentbox ls` | List environments and their ports |
-| `agentbox url <project>` | Show the URL and password again |
+| `agentbox ls` | List environments, their profiles and ports |
+| `agentbox shell <project> [cmd...]` | Open a shell or run a command inside one |
+| `agentbox url <project>` | Show how to reach it again |
 | `agentbox stop <project>` | Stop it, keeping everything |
 | `agentbox rm <project>` | Remove the container, keeping the home volume |
 | `agentbox purge <project>` | Delete container, image, home volume and settings |
@@ -86,7 +109,7 @@ change them, `agentbox rm <project>` and `up` again.
 
 ## Remote access
 
-`up` takes `--bind` to choose who can reach a desktop, and `--port` to fix
+Desktop profiles only. `up` takes `--bind` to choose who can reach a desktop, and `--port` to fix
 the host port instead of picking a free one:
 
 ```bash
@@ -114,6 +137,8 @@ Each project gets its own image: the base plus the tools you choose.
 - Named tools are install scripts in `tools/`, run as root at build time.
   Add your own as `tools/<name>.sh`.
 - `apt:<package>` installs any package from the Ubuntu archive.
+- A tool script can limit itself to certain profiles with a
+  `# profiles: kde` comment near the top; `claude-desktop` does.
 
 After changing a project's tools, apply them with
 `agentbox rm <project> && agentbox up <project>`. The home volume carries over.
@@ -127,4 +152,6 @@ After changing a project's tools, apply them with
 - The desktop is reachable from this machine only by default, with a
   generated password stored in `~/.config/agentbox/`. See "Remote access".
 - Network egress is not restricted.
+- The `headless` profile gives its user passwordless `sudo` inside the
+  container so agents can install packages.
 - Sharing the GPU gives the container access to the host's NVIDIA driver.

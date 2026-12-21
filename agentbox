@@ -1,18 +1,26 @@
 #!/usr/bin/env bash
-# agentbox - per-project Selkies KDE desktops on rootless Podman.
+# agentbox - isolated per-project environments for AI agents on rootless Podman.
 #
-#   agentbox build                    build the shared base image from ./Containerfile
+#   agentbox profiles                 list environment profiles
+#   agentbox build [profile...]       build base images (all profiles by default)
 #   agentbox tools                    list available tools
 #   agentbox set <project> [tool...]  choose the tools for a project
-#   agentbox up <project> [dir] [--mount SPEC]... [--bind WHERE] [--port N]
-#                                     create or start a desktop; optionally bind-mount
-#                                     a host project dir at /home/ubuntu/workspace
-#   agentbox shares                   list shared folders and who mounts them
-#   agentbox url <project>            print the URL and login
-#   agentbox stop <project>           stop the desktop (state is kept)
+#   agentbox up <project> [dir] [--profile P] [--mount SPEC]... [--bind WHERE] [--port N]
+#                                     create or start an environment; optionally
+#                                     bind-mount a host project dir at
+#                                     /home/ubuntu/workspace
+#   agentbox shell <project> [cmd...] open a shell (or run a command) inside it
+#   agentbox url <project>            print how to reach it
+#   agentbox stop <project>           stop it (state is kept)
 #   agentbox rm <project>             remove the container (home volume is kept)
 #   agentbox purge <project>          remove container, image, home volume, settings
-#   agentbox ls                       list desktops
+#   agentbox ls                       list environments
+#   agentbox shares                   list shared folders and who mounts them
+#
+# --profile picks the kind of environment (see `agentbox profiles`):
+#   kde         a GPU-accelerated KDE Plasma desktop in your browser
+#   headless    no desktop; you and your agents work through `agentbox shell`
+# It is remembered per project in ./projects/<project>.profile.
 #
 # --mount gives a project storage that lives on the host, so the host and any
 # number of projects can exchange files through it. SPEC is SRC[:DEST][:ro]:
@@ -23,7 +31,7 @@
 #   :ro           read-only for this project
 # Give the same NAME or path to several projects to share it between them.
 #
-# --bind chooses who can reach the desktop. WHERE is one of, or a comma list of:
+# --bind chooses who can reach a desktop (not used by headless). WHERE is one of, or a comma list of:
 #   localhost   this machine only (default)
 #   lan         this machine's address on the local network
 #   tailscale   this machine's Tailscale address
@@ -31,15 +39,16 @@
 #   <IPv4>      a specific address
 # --port fixes the host port instead of picking a free one.
 #
-# dir, --mount, --bind and --port are applied when a container is created; to
-# change them, `agentbox rm <project>` then `up` again with the new options.
+# dir, --profile, --mount, --bind and --port are applied when a container is
+# created; to change them, `agentbox rm <project>` then `up` again.
 #
 # A tool is either a script in ./tools (named without .sh) or apt:<package>.
+# Some tools only make sense on certain profiles; `agentbox tools` says which.
 # A project's tools are stored one per line in ./projects/<project>.tools,
 # which you can also edit by hand.
 #
 # Environment:
-#   AGENTBOX_BASE    base image           (default localhost/agent-desktop:latest)
+#   AGENTBOX_PROFILE profile for new projects            (default kde)
 #   AGENTBOX_GPU     device to pass, "auto" or "none"   (default auto)
 #                    auto: nvidia.com/gpu=all when the NVIDIA CDI spec exists
 #                    on Linux; /dev/dri when a macOS podman machine exposes
@@ -49,10 +58,10 @@
 #                                         (default ~/agentbox-shares)
 #   AGENTBOX_USERNS  user namespace mode, or "none"
 #                                         (default keep-id:uid=1000,gid=1000)
-#   AGENTBOX_SIZE    WxH                  (default 1920x1080)
+#   AGENTBOX_SIZE    desktop size, WxH    (default 1920x1080)
 set -euo pipefail
 
-BASE="${AGENTBOX_BASE:-localhost/agent-desktop:latest}"
+PROFILE="${AGENTBOX_PROFILE:-kde}"
 GPU="${AGENTBOX_GPU:-auto}"
 OS="$(uname -s)"
 SIZE="${AGENTBOX_SIZE:-1920x1080}"
@@ -74,7 +83,35 @@ need_name() {
 cname() { echo "agent-$1"; }
 vname() { echo "agent-$1-home"; }
 iname() { echo "localhost/agent-$1:latest"; }
+bname() { echo "localhost/agentbox-$1:latest"; }     # base image of a profile
 tfile() { echo "$HERE/projects/$1.tools"; }
+pfile() { echo "$HERE/projects/$1.profile"; }
+
+check_profile() {
+  [[ "${1:-}" =~ ^[a-zA-Z0-9_-]+$ && -f "$HERE/profiles/$1/Containerfile" ]] \
+    || die "unknown profile: ${1:-} (see 'agentbox profiles')"
+}
+
+# Read KEY from a profile's profile.conf.
+profile_get() {
+  sed -n "s/^$2=//p" "$HERE/profiles/$1/profile.conf" 2>/dev/null | head -n1
+}
+
+# The profile a project uses: its saved choice, else the default.
+project_profile() {
+  local f p; f="$(pfile "$1")"
+  if [[ -f "$f" ]]; then p="$(tr -d '[:space:]' < "$f")"; else p="$PROFILE"; fi
+  check_profile "$p"
+  echo "$p"
+}
+
+# The profile a container was created with.
+container_profile() {
+  local p
+  p="$(podman container inspect -f '{{index .Config.Labels "agentbox.profile"}}' "$(cname "$1")" 2>/dev/null || true)"
+  [[ -n "$p" && "$p" != "<no value>" ]] || p="$(project_profile "$1")"
+  echo "$p"
+}
 
 password() {
   local f="$STATE/$1.passwd"
@@ -85,8 +122,13 @@ password() {
   cat "$f"
 }
 
-show_url() {
+# Tell the user how to reach a running environment.
+show_access() {
   local addr host port pw
+  if [[ "$(profile_get "$(container_profile "$1")" KIND)" == "headless" ]]; then
+    echo "$1 is running (headless). Open a shell with: agentbox shell $1"
+    return
+  fi
   pw="$(password "$1")"
   podman port "$(cname "$1")" 8080/tcp | while read -r addr; do
     host="${addr%:*}"; port="${addr##*:}"
@@ -235,6 +277,11 @@ project_tools() {
   grep -Ev '^[[:space:]]*(#|$)' "$f" | tr -d '[:blank:]' | sort -u
 }
 
+# Profiles a tool script is limited to (empty: any).
+tool_profiles() {
+  sed -n '1,6s/^# profiles:[[:space:]]*//p' "$HERE/tools/$1.sh" | head -n1
+}
+
 check_tool() {
   case "$1" in
     apt:*) [[ "${1#apt:}" =~ ^[a-z0-9][a-z0-9+.-]*$ ]] || die "bad package name: $1" ;;
@@ -244,19 +291,19 @@ check_tool() {
 }
 
 ensure_base() {
-  podman image exists "$BASE" || cmd_build
+  podman image exists "$(bname "$1")" || cmd_build "$1"
 }
 
 # Build (or reuse) the image for a project and print its name.
 project_image() {
-  local name="$1" tools t cf
+  local name="$1" profile="$2" tools t cf only
   tools="$(project_tools "$name")"
-  if [[ -z "$tools" ]]; then echo "$BASE"; return; fi
+  if [[ -z "$tools" ]]; then bname "$profile"; return; fi
 
   mkdir -p "$STATE"
   cf="$STATE/$name.Containerfile"
   {
-    echo "FROM $BASE"
+    echo "FROM $(bname "$profile")"
     echo "USER 0"
     while read -r t; do
       check_tool "$t"
@@ -264,6 +311,9 @@ project_image() {
         apt:*)
           echo "RUN apt-get update && apt-get install -y --no-install-recommends ${t#apt:} && rm -rf /var/lib/apt/lists/*" ;;
         *)
+          only="$(tool_profiles "$t")"
+          [[ -z "$only" || " $only " == *" $profile "* ]] \
+            || die "tool '$t' needs profile: $only (project $name uses $profile)"
           echo "COPY tools/$t.sh /tmp/agentbox-tools/$t.sh"
           echo "RUN bash /tmp/agentbox-tools/$t.sh" ;;
       esac
@@ -275,17 +325,35 @@ project_image() {
   iname "$name"
 }
 
+cmd_profiles() {
+  local d p
+  for d in "$HERE"/profiles/*/; do
+    p="$(basename "$d")"
+    [[ -f "$d/Containerfile" ]] || continue
+    printf '  %-10s %s%s\n' "$p" "$(profile_get "$p" DESCRIPTION)" \
+      "$([[ "$p" == "$PROFILE" ]] && echo '  [default]')"
+  done
+}
+
 cmd_build() {
-  podman build -t "$BASE" -f "$HERE/Containerfile" "$HERE" >&2
+  local p d
+  if (( $# == 0 )); then
+    for d in "$HERE"/profiles/*/; do
+      [[ -f "$d/Containerfile" ]] && set -- "$@" "$(basename "$d")"
+    done
+  fi
+  for p in "$@"; do
+    check_profile "$p"
+    podman build -t "$(bname "$p")" -f "$HERE/profiles/$p/Containerfile" "$HERE/profiles/$p" >&2
+  done
 }
 
 cmd_tools() {
-  local f
-  echo "Already in the base image: KDE Plasma, Firefox, Google Chrome"
-  echo "Tools:"
+  local f t only
   for f in "$HERE"/tools/*.sh; do
     [[ -f "$f" ]] || continue
-    printf '  %-16s %s\n' "$(basename "$f" .sh)" "$(sed -n '2s/^# *//p' "$f")"
+    t="$(basename "$f" .sh)"; only="$(tool_profiles "$t")"
+    printf '  %-16s %s%s\n' "$t" "$(sed -n '2s/^# *//p' "$f")" "${only:+  [$only only]}"
   done
   printf '  %-16s %s\n' "apt:<package>" "any package from the Ubuntu archive"
 }
@@ -303,7 +371,7 @@ cmd_set() {
 }
 
 cmd_up() {
-  local name="" dir="" bind="$BIND" port="" c image opts=0
+  local name="" dir="" bind="" port="" profile="" kind c image opts=0
   local -a mounts=()
   while (( $# )); do
     [[ "$1" == --* ]] && opts=1
@@ -311,6 +379,8 @@ cmd_up() {
       --mount)   [[ -n "${2:-}" ]] || die "--mount needs a value"
                  mounts+=("$2"); shift 2 ;;
       --mount=*) mounts+=("${1#*=}"); shift ;;
+      --profile)   profile="${2:-}"; shift 2 || die "--profile needs a value" ;;
+      --profile=*) profile="${1#*=}"; shift ;;
       --bind)   bind="${2:-}"; shift 2 || die "--bind needs a value" ;;
       --bind=*) bind="${1#*=}"; shift ;;
       --port)   port="${2:-}"; shift 2 || die "--port needs a value" ;;
@@ -325,49 +395,70 @@ cmd_up() {
   need_name "$name"
   c="$(cname "$name")"
 
-  ensure_base
-  image="$(project_image "$name")"
-
   if podman container exists "$c"; then
+    profile="$(container_profile "$name")"
+    ensure_base "$profile"
+    image="$(project_image "$name" "$profile")"
     if [[ "$(podman container inspect -f '{{.Image}}' "$c")" != "$(podman image inspect -f '{{.Id}}' "$image")" ]]; then
       echo "note: the image for $name has changed; to apply it run:" >&2
       echo "      agentbox rm $name && agentbox up $name [options]" >&2
     fi
     if (( opts )); then
-      echo "note: $name already exists, so dir, --mount, --bind and --port were ignored;" >&2
+      echo "note: $name already exists, so its creation options were ignored;" >&2
       echo "      to apply them run: agentbox rm $name, then this command again" >&2
     fi
     podman start "$c" >/dev/null
-    show_url "$name"
+    show_access "$name"
     return
   fi
 
-  [[ -z "$port" ]] && port="$(free_port)"
-  [[ "$port" =~ ^[0-9]+$ ]] && (( port >= 1024 && port <= 65535 )) \
-    || die "--port must be a number from 1024 to 65535"
+  # New container: settle the profile and remember it for this project.
+  if [[ -n "$profile" ]]; then
+    check_profile "$profile"
+    mkdir -p "$HERE/projects"
+    echo "$profile" > "$(pfile "$name")"
+  else
+    profile="$(project_profile "$name")"
+  fi
+  kind="$(profile_get "$profile" KIND)"
+  ensure_base "$profile"
+  image="$(project_image "$name" "$profile")"
 
   local args=(
     -d --name "$c"
     --label agentbox=1
-    --shm-size=2g
+    --label "agentbox.profile=$profile"
     -e "TZ=$(host_tz)"
-    -e "PASSWD=$(password "$name")"
-    -e "DISPLAY_SIZEW=${SIZE%x*}" -e "DISPLAY_SIZEH=${SIZE#*x}"
     -v "$(vname "$name"):/home/ubuntu"
   )
 
-  # One published port per --bind address, all on the same host port.
-  local words w ip seen=" "
-  IFS=, read -ra words <<< "$bind"
-  (( ${#words[@]} )) || die "--bind needs a value"
-  for w in "${words[@]}"; do
-    ip="$(resolve_bind "$w")"
-    [[ "$seen" == *" $ip "* ]] && continue
-    seen+="$ip "
-    args+=(-p "$ip:$port:8080")
-  done
-  [[ "$seen" == *" 0.0.0.0 "* && "$seen" != " 0.0.0.0 " ]] \
-    && die "--bind all already covers every address; use it on its own"
+  if [[ "$kind" == "headless" ]]; then
+    [[ -z "$bind$port" ]] || die "profile $profile has no desktop to publish; drop --bind/--port"
+  else
+    [[ -n "$bind" ]] || bind="$BIND"
+    [[ -z "$port" ]] && port="$(free_port)"
+    [[ "$port" =~ ^[0-9]+$ ]] && (( port >= 1024 && port <= 65535 )) \
+      || die "--port must be a number from 1024 to 65535"
+
+    args+=(
+      --shm-size=2g
+      -e "PASSWD=$(password "$name")"
+      -e "DISPLAY_SIZEW=${SIZE%x*}" -e "DISPLAY_SIZEH=${SIZE#*x}"
+    )
+
+    # One published port per --bind address, all on the same host port.
+    local words w ip seen=" "
+    IFS=, read -ra words <<< "$bind"
+    (( ${#words[@]} )) || die "--bind needs a value"
+    for w in "${words[@]}"; do
+      ip="$(resolve_bind "$w")"
+      [[ "$seen" == *" $ip "* ]] && continue
+      seen+="$ip "
+      args+=(-p "$ip:$port:8080")
+    done
+    [[ "$seen" == *" 0.0.0.0 "* && "$seen" != " 0.0.0.0 " ]] \
+      && die "--bind all already covers every address; use it on its own"
+  fi
 
   local gpu; gpu="$(gpu_device)"
   [[ "$gpu" != "none" ]] && args+=(--device "$gpu")
@@ -388,10 +479,22 @@ cmd_up() {
   done
 
   podman run "${args[@]}" "$image" >/dev/null
-  show_url "$name"
+  show_access "$name"
 }
 
-cmd_url()   { need_name "${1:-}"; show_url "$1"; }
+cmd_url()   { need_name "${1:-}"; show_access "$1"; }
+cmd_shell() {
+  need_name "${1:-}"
+  local c tty=-i; c="$(cname "$1")"; shift
+  podman container exists "$c" || die "no such environment; create it with: agentbox up ${c#agent-}"
+  podman start "$c" >/dev/null
+  [[ -t 0 && -t 1 ]] && tty=-it
+  if (( $# )); then
+    podman exec "$tty" -w /home/ubuntu "$c" "$@"
+  else
+    podman exec "$tty" -w /home/ubuntu "$c" bash -l
+  fi
+}
 cmd_stop()  { need_name "${1:-}"; podman stop "$(cname "$1")"; }
 cmd_rm()    { need_name "${1:-}"; podman rm -f "$(cname "$1")"; }
 cmd_purge() {
@@ -399,7 +502,7 @@ cmd_purge() {
   podman rm -f --ignore "$(cname "$1")"
   podman volume rm --force "$(vname "$1")"
   podman rmi --force --ignore "$(iname "$1")" 2>/dev/null || true
-  rm -f "$STATE/$1.passwd" "$STATE/$1.Containerfile" "$(tfile "$1")"
+  rm -f "$STATE/$1.passwd" "$STATE/$1.Containerfile" "$(tfile "$1")" "$(pfile "$1")"
 }
 cmd_shares() {
   local d n users
@@ -414,10 +517,10 @@ cmd_shares() {
 }
 cmd_ls() {
   podman ps -a --filter label=agentbox=1 \
-    --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
+    --format 'table {{.Names}}\t{{index .Labels "agentbox.profile"}}\t{{.Status}}\t{{.Ports}}'
 }
 
 case "${1:-}" in
-  build|tools|set|up|shares|url|stop|rm|purge|ls) c="$1"; shift; "cmd_$c" "$@" ;;
-  *) sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  profiles|build|tools|set|up|shell|shares|url|stop|rm|purge|ls) c="$1"; shift; "cmd_$c" "$@" ;;
+  *) sed -n '2,61p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
