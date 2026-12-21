@@ -4,6 +4,7 @@
 FROM ghcr.io/selkies-project/selkies-egl-desktop:26.04
 
 USER 0
+ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && \
     apt-get install -y --no-install-recommends git curl ca-certificates gnupg && \
     rm -rf /var/lib/apt/lists/*

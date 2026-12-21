@@ -305,6 +305,7 @@ project_image() {
   {
     echo "FROM $(bname "$profile")"
     echo "USER 0"
+    echo "ARG DEBIAN_FRONTEND=noninteractive"
     while read -r t; do
       check_tool "$t"
       case "$t" in
@@ -434,6 +435,8 @@ cmd_up() {
 
   if [[ "$kind" == "headless" ]]; then
     [[ -z "$bind$port" ]] || die "profile $profile has no desktop to publish; drop --bind/--port"
+    # A tiny init as PID 1, so `stop` is immediate and stray processes are reaped.
+    args+=(--init)
   else
     [[ -n "$bind" ]] || bind="$BIND"
     [[ -z "$port" ]] && port="$(free_port)"
