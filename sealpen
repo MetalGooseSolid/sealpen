@@ -323,7 +323,7 @@ project_image() {
     echo "USER 1000"
   } > "$cf"
 
-  podman build -t "$(iname "$name")" -f "$cf" "$HERE" >&2
+  podman build --format docker -t "$(iname "$name")" -f "$cf" "$HERE" >&2
   iname "$name"
 }
 
@@ -346,7 +346,7 @@ cmd_build() {
   fi
   for p in "$@"; do
     check_profile "$p"
-    podman build -t "$(bname "$p")" -f "$HERE/profiles/$p/Containerfile" "$HERE/profiles/$p" >&2
+    podman build --format docker -t "$(bname "$p")" -f "$HERE/profiles/$p/Containerfile" "$HERE/profiles/$p" >&2
   done
 }
 
