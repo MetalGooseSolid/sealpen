@@ -1,9 +1,9 @@
-# podbox
+# sealpen
 
 A simple, opinionated Podman wrapper for sandboxing, built mainly for
 running AI agents.
 
-podbox gives each project its own isolated environment on rootless Podman,
+sealpen gives each project its own isolated environment on rootless Podman,
 either a GPU-accelerated desktop or a headless shell, with one command each
 to create it, enter it, share storage with it, and tear it down.
 
@@ -18,10 +18,10 @@ Each project picks a profile, the kind of environment it gets:
 | Profile | What you get | How you use it |
 |---|---|---|
 | `kde` (default) | GPU-accelerated KDE Plasma desktop with Firefox and Chrome, built on [Selkies](https://github.com/selkies-project/docker-selkies-egl-desktop) | Open the printed URL in a browser |
-| `headless` | A plain Ubuntu shell environment for command-line agents | `podbox shell <project>` |
+| `headless` | A plain Ubuntu shell environment for command-line agents | `sealpen shell <project>` |
 
 A profile is a folder under `profiles/` with a `Containerfile` and a
-`profile.conf`; `podbox profiles` lists them.
+`profile.conf`; `sealpen profiles` lists them.
 
 ## Requirements
 
@@ -30,7 +30,7 @@ A profile is a folder under `profiles/` with a `Containerfile` and a
   (`nvidia-ctk cdi list` should show `nvidia.com/gpu=all`)
 - The script runs on the bash 3.2 that ships with macOS
 
-The GPU is detected automatically; set `PODBOX_GPU=none` to run without
+The GPU is detected automatically; set `SEALPEN_GPU=none` to run without
 one, or to a device name to choose it yourself.
 
 ### macOS (untested)
@@ -50,18 +50,18 @@ Known open questions:
 ## Quick start
 
 ```bash
-./podbox build                                  # build the base images
-./podbox tools                                  # list available tools
+./sealpen build                                  # build the base images
+./sealpen tools                                  # list available tools
 
 # A desktop agent
-./podbox set studio blender claude-desktop
-./podbox up studio                              # prints URL and login
+./sealpen set studio blender claude-desktop
+./sealpen up studio                              # prints URL and login
 
 # A headless agent working on a host folder
-./podbox set api claude-code
-./podbox up api ~/code/api --profile headless
-./podbox shell api                              # interactive shell
-./podbox shell api claude --version             # or run one command
+./sealpen set api claude-code
+./sealpen up api ~/code/api --profile headless
+./sealpen shell api                              # interactive shell
+./sealpen shell api claude --version             # or run one command
 ```
 
 For a desktop, open the printed URL, accept the self-signed certificate,
@@ -72,12 +72,12 @@ don't need `--profile`.
 
 | Command | What it does |
 |---|---|
-| `podbox ls` | List environments, their profiles and ports |
-| `podbox shell <project> [cmd...]` | Open a shell or run a command inside one |
-| `podbox url <project>` | Show how to reach it again |
-| `podbox stop <project>` | Stop it, keeping everything |
-| `podbox rm <project>` | Remove the container, keeping the home volume |
-| `podbox purge <project>` | Delete container, image, home volume and settings |
+| `sealpen ls` | List environments, their profiles and ports |
+| `sealpen shell <project> [cmd...]` | Open a shell or run a command inside one |
+| `sealpen url <project>` | Show how to reach it again |
+| `sealpen stop <project>` | Stop it, keeping everything |
+| `sealpen rm <project>` | Remove the container, keeping the home volume |
+| `sealpen purge <project>` | Delete container, image, home volume and settings |
 
 ## Storage
 
@@ -85,17 +85,17 @@ Each project has a private home volume. To exchange files with the host or
 with other projects, mount folders that live on the host:
 
 ```bash
-./podbox up alpha --mount assets                 # shared folder "assets"
-./podbox up beta  --mount assets --mount refs:ro # same folder, plus a read-only one
-./podbox up gamma --mount ~/Pictures/renders:/data/renders
-./podbox shares                                  # list shared folders and users
+./sealpen up alpha --mount assets                 # shared folder "assets"
+./sealpen up beta  --mount assets --mount refs:ro # same folder, plus a read-only one
+./sealpen up gamma --mount ~/Pictures/renders:/data/renders
+./sealpen shares                                  # list shared folders and users
 ```
 
 `--mount` takes `SRC[:DEST][:ro]` and can be repeated:
 
 | Part | Meaning |
 |---|---|
-| `NAME` | A shared folder at `~/podbox-shares/NAME` on the host, created on first use, mounted at `/mnt/NAME` |
+| `NAME` | A shared folder at `~/sealpen-shares/NAME` on the host, created on first use, mounted at `/mnt/NAME` |
 | `/host/path` | Any existing host folder, mounted at `/mnt/<folder name>` |
 | `:DEST` | Mount at this absolute path inside the container instead |
 | `:ro` | Read-only for this project |
@@ -103,11 +103,11 @@ with other projects, mount folders that live on the host:
 Give the same name or path to several projects to share it. From the host,
 just use the folder: files belong to your own user, because every container
 maps your user onto its `ubuntu` user. Change the shared-folder location
-with `PODBOX_SHARES`.
+with `SEALPEN_SHARES`.
 
 Nothing coordinates concurrent writes, so two agents editing the same file
 will overwrite each other. Mounts are fixed when a container is created; to
-change them, `podbox rm <project>` and `up` again.
+change them, `sealpen rm <project>` and `up` again.
 
 ## Remote access
 
@@ -115,8 +115,8 @@ Desktop profiles only. `up` takes `--bind` to choose who can reach a desktop, an
 the host port instead of picking a free one:
 
 ```bash
-./podbox up myproject --bind tailscale
-./podbox up myproject --bind lan,tailscale --port 31000
+./sealpen up myproject --bind tailscale
+./sealpen up myproject --bind lan,tailscale --port 31000
 ```
 
 | `--bind` | Reachable from |
@@ -127,9 +127,9 @@ the host port instead of picking a free one:
 | `all` | Every interface: LAN, Tailscale and anything else |
 | an IPv4 address | That address only |
 
-Combine values with commas. Set `PODBOX_BIND` to change the default.
+Combine values with commas. Set `SEALPEN_BIND` to change the default.
 Both options apply when a container is created; to change them, run
-`podbox rm <project>` and `up` again. `lan` records the address at that
+`sealpen rm <project>` and `up` again. `lan` records the address at that
 moment, so recreate the container if your LAN address changes.
 
 ## Tools
@@ -143,7 +143,7 @@ Each project gets its own image: the base plus the tools you choose.
   `# profiles: kde` comment near the top; `claude-desktop` does.
 
 After changing a project's tools, apply them with
-`podbox rm <project> && podbox up <project>`. The home volume carries over.
+`sealpen rm <project> && sealpen up <project>`. The home volume carries over.
 
 ## Isolation notes
 
@@ -152,7 +152,7 @@ After changing a project's tools, apply them with
 - Anything you mount is writable by that project unless you add `:ro`, and
   a shared folder is a path between otherwise separate projects.
 - The desktop is reachable from this machine only by default, with a
-  generated password stored in `~/.config/podbox/`. See "Remote access".
+  generated password stored in `~/.config/sealpen/`. See "Remote access".
 - Network egress is not restricted.
 - The `headless` profile gives its user passwordless `sudo` inside the
   container so agents can install packages.

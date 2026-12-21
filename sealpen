@@ -1,31 +1,31 @@
 #!/usr/bin/env bash
-# podbox - a simple, opinionated Podman wrapper for sandboxing, built mainly
+# sealpen - a simple, opinionated Podman wrapper for sandboxing, built mainly
 # for running AI agents in isolated per-project environments.
 #
-#   podbox profiles                 list environment profiles
-#   podbox build [profile...]       build base images (all profiles by default)
-#   podbox tools                    list available tools
-#   podbox set <project> [tool...]  choose the tools for a project
-#   podbox up <project> [dir] [--profile P] [--mount SPEC]... [--bind WHERE] [--port N]
+#   sealpen profiles                 list environment profiles
+#   sealpen build [profile...]       build base images (all profiles by default)
+#   sealpen tools                    list available tools
+#   sealpen set <project> [tool...]  choose the tools for a project
+#   sealpen up <project> [dir] [--profile P] [--mount SPEC]... [--bind WHERE] [--port N]
 #                                     create or start an environment; optionally
 #                                     bind-mount a host project dir at
 #                                     /home/ubuntu/workspace
-#   podbox shell <project> [cmd...] open a shell (or run a command) inside it
-#   podbox url <project>            print how to reach it
-#   podbox stop <project>           stop it (state is kept)
-#   podbox rm <project>             remove the container (home volume is kept)
-#   podbox purge <project>          remove container, image, home volume, settings
-#   podbox ls                       list environments
-#   podbox shares                   list shared folders and who mounts them
+#   sealpen shell <project> [cmd...] open a shell (or run a command) inside it
+#   sealpen url <project>            print how to reach it
+#   sealpen stop <project>           stop it (state is kept)
+#   sealpen rm <project>             remove the container (home volume is kept)
+#   sealpen purge <project>          remove container, image, home volume, settings
+#   sealpen ls                       list environments
+#   sealpen shares                   list shared folders and who mounts them
 #
-# --profile picks the kind of environment (see `podbox profiles`):
+# --profile picks the kind of environment (see `sealpen profiles`):
 #   kde         a GPU-accelerated KDE Plasma desktop in your browser
-#   headless    no desktop; you and your agents work through `podbox shell`
+#   headless    no desktop; you and your agents work through `sealpen shell`
 # It is remembered per project in ./projects/<project>.profile.
 #
 # --mount gives a project storage that lives on the host, so the host and any
 # number of projects can exchange files through it. SPEC is SRC[:DEST][:ro]:
-#   NAME          a shared folder, kept at $PODBOX_SHARES/NAME on the host
+#   NAME          a shared folder, kept at $SEALPEN_SHARES/NAME on the host
 #                 and created on first use; appears at /mnt/NAME
 #   /host/path    any existing host folder; appears at /mnt/<folder name>
 #   :DEST         mount it at this absolute path inside the container instead
@@ -41,56 +41,56 @@
 # --port fixes the host port instead of picking a free one.
 #
 # dir, --profile, --mount, --bind and --port are applied when a container is
-# created; to change them, `podbox rm <project>` then `up` again.
+# created; to change them, `sealpen rm <project>` then `up` again.
 #
 # A tool is either a script in ./tools (named without .sh) or apt:<package>.
-# Some tools only make sense on certain profiles; `podbox tools` says which.
+# Some tools only make sense on certain profiles; `sealpen tools` says which.
 # A project's tools are stored one per line in ./projects/<project>.tools,
 # which you can also edit by hand.
 #
 # Environment:
-#   PODBOX_PROFILE profile for new projects            (default kde)
-#   PODBOX_GPU     device to pass, "auto" or "none"   (default auto)
+#   SEALPEN_PROFILE profile for new projects            (default kde)
+#   SEALPEN_GPU     device to pass, "auto" or "none"   (default auto)
 #                    auto: nvidia.com/gpu=all when the NVIDIA CDI spec exists
 #                    on Linux; /dev/dri when a macOS podman machine exposes
 #                    one (krunkit / libkrun); otherwise none
-#   PODBOX_BIND    default for --bind    (default localhost)
-#   PODBOX_SHARES  where shared folders live on the host
-#                                         (default ~/podbox-shares)
-#   PODBOX_USERNS  user namespace mode, or "none"
+#   SEALPEN_BIND    default for --bind    (default localhost)
+#   SEALPEN_SHARES  where shared folders live on the host
+#                                         (default ~/sealpen-shares)
+#   SEALPEN_USERNS  user namespace mode, or "none"
 #                                         (default keep-id:uid=1000,gid=1000)
-#   PODBOX_SIZE    desktop size, WxH    (default 1920x1080)
+#   SEALPEN_SIZE    desktop size, WxH    (default 1920x1080)
 set -euo pipefail
 
-PROFILE="${PODBOX_PROFILE:-kde}"
-GPU="${PODBOX_GPU:-auto}"
+PROFILE="${SEALPEN_PROFILE:-kde}"
+GPU="${SEALPEN_GPU:-auto}"
 OS="$(uname -s)"
-SIZE="${PODBOX_SIZE:-1920x1080}"
-BIND="${PODBOX_BIND:-localhost}"
-SHARES="${PODBOX_SHARES:-$HOME/podbox-shares}"
+SIZE="${SEALPEN_SIZE:-1920x1080}"
+BIND="${SEALPEN_BIND:-localhost}"
+SHARES="${SEALPEN_SHARES:-$HOME/sealpen-shares}"
 # Every container maps your host user onto the container's ubuntu user
 # (uid 1000). Files in mounted folders then belong to you on the host, and
 # every project sees the same owner, which is what makes sharing work.
-USERNS="${PODBOX_USERNS:-keep-id:uid=1000,gid=1000}"
-STATE="${XDG_CONFIG_HOME:-$HOME/.config}/podbox"
+USERNS="${SEALPEN_USERNS:-keep-id:uid=1000,gid=1000}"
+STATE="${XDG_CONFIG_HOME:-$HOME/.config}/sealpen"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-die() { echo "podbox: $*" >&2; exit 1; }
+die() { echo "sealpen: $*" >&2; exit 1; }
 
 need_name() {
   [[ "${1:-}" =~ ^[a-z0-9][a-z0-9_.-]*$ ]] || die "project name required (lowercase letters, digits, _ . -)"
 }
 
-cname() { echo "podbox-$1"; }
-vname() { echo "podbox-$1-home"; }
-iname() { echo "localhost/podbox/$1:latest"; }
-bname() { echo "localhost/podbox-base/$1:latest"; }     # base image of a profile
+cname() { echo "sealpen-$1"; }
+vname() { echo "sealpen-$1-home"; }
+iname() { echo "localhost/sealpen/$1:latest"; }
+bname() { echo "localhost/sealpen-base/$1:latest"; }     # base image of a profile
 tfile() { echo "$HERE/projects/$1.tools"; }
 pfile() { echo "$HERE/projects/$1.profile"; }
 
 check_profile() {
   [[ "${1:-}" =~ ^[a-zA-Z0-9_-]+$ && -f "$HERE/profiles/$1/Containerfile" ]] \
-    || die "unknown profile: ${1:-} (see 'podbox profiles')"
+    || die "unknown profile: ${1:-} (see 'sealpen profiles')"
 }
 
 # Read KEY from a profile's profile.conf.
@@ -109,7 +109,7 @@ project_profile() {
 # The profile a container was created with.
 container_profile() {
   local p
-  p="$(podman container inspect -f '{{index .Config.Labels "podbox.profile"}}' "$(cname "$1")" 2>/dev/null || true)"
+  p="$(podman container inspect -f '{{index .Config.Labels "sealpen.profile"}}' "$(cname "$1")" 2>/dev/null || true)"
   [[ -n "$p" && "$p" != "<no value>" ]] || p="$(project_profile "$1")"
   echo "$p"
 }
@@ -127,7 +127,7 @@ password() {
 show_access() {
   local addr host port pw
   if [[ "$(profile_get "$(container_profile "$1")" KIND)" == "headless" ]]; then
-    echo "$1 is running (headless). Open a shell with: podbox shell $1"
+    echo "$1 is running (headless). Open a shell with: sealpen shell $1"
     return
   fi
   pw="$(password "$1")"
@@ -287,7 +287,7 @@ check_tool() {
   case "$1" in
     apt:*) [[ "${1#apt:}" =~ ^[a-z0-9][a-z0-9+.-]*$ ]] || die "bad package name: $1" ;;
     *)     [[ "$1" =~ ^[a-zA-Z0-9_-]+$ && -f "$HERE/tools/$1.sh" ]] \
-             || die "unknown tool: $1 (see 'podbox tools')" ;;
+             || die "unknown tool: $1 (see 'sealpen tools')" ;;
   esac
 }
 
@@ -316,8 +316,8 @@ project_image() {
           only="$(tool_profiles "$t")"
           [[ -z "$only" || " $only " == *" $profile "* ]] \
             || die "tool '$t' needs profile: $only (project $name uses $profile)"
-          echo "COPY tools/$t.sh /tmp/podbox-tools/$t.sh"
-          echo "RUN bash /tmp/podbox-tools/$t.sh" ;;
+          echo "COPY tools/$t.sh /tmp/sealpen-tools/$t.sh"
+          echo "RUN bash /tmp/sealpen-tools/$t.sh" ;;
       esac
     done <<< "$tools"
     echo "USER 1000"
@@ -368,7 +368,7 @@ cmd_set() {
   printf '%s\n' "$@" | grep -v '^$' > "$(tfile "$name")" || true
   echo "tools for $name: ${*:-(none)}"
   if podman container exists "$(cname "$name")"; then
-    echo "to apply: podbox rm $name && podbox up $name [options]"
+    echo "to apply: sealpen rm $name && sealpen up $name [options]"
   fi
 }
 
@@ -403,11 +403,11 @@ cmd_up() {
     image="$(project_image "$name" "$profile")"
     if [[ "$(podman container inspect -f '{{.Image}}' "$c")" != "$(podman image inspect -f '{{.Id}}' "$image")" ]]; then
       echo "note: the image for $name has changed; to apply it run:" >&2
-      echo "      podbox rm $name && podbox up $name [options]" >&2
+      echo "      sealpen rm $name && sealpen up $name [options]" >&2
     fi
     if (( opts )); then
       echo "note: $name already exists, so its creation options were ignored;" >&2
-      echo "      to apply them run: podbox rm $name, then this command again" >&2
+      echo "      to apply them run: sealpen rm $name, then this command again" >&2
     fi
     podman start "$c" >/dev/null
     show_access "$name"
@@ -428,8 +428,8 @@ cmd_up() {
 
   local args=(
     -d --name "$c"
-    --label podbox=1
-    --label "podbox.profile=$profile"
+    --label sealpen=1
+    --label "sealpen.profile=$profile"
     -e "TZ=$(host_tz)"
     -v "$(vname "$name"):/home/ubuntu"
   )
@@ -490,7 +490,7 @@ cmd_url()   { need_name "${1:-}"; show_access "$1"; }
 cmd_shell() {
   need_name "${1:-}"
   local c tty=-i; c="$(cname "$1")"; shift
-  podman container exists "$c" || die "no such environment; create it with: podbox up ${c#podbox-}"
+  podman container exists "$c" || die "no such environment; create it with: sealpen up ${c#sealpen-}"
   podman start "$c" >/dev/null
   [[ -t 0 && -t 1 ]] && tty=-it
   if (( $# )); then
@@ -514,14 +514,14 @@ cmd_shares() {
   for d in "$SHARES"/*/; do
     [[ -d "$d" ]] || continue
     d="${d%/}"; n="$(basename "$d")"
-    users="$(podman ps -a --filter label=podbox=1 --filter "volume=$d" --format '{{.Names}}' \
-             | sed 's/^podbox-//' | paste -sd, -)"
+    users="$(podman ps -a --filter label=sealpen=1 --filter "volume=$d" --format '{{.Names}}' \
+             | sed 's/^sealpen-//' | paste -sd, -)"
     printf '%-20s %-40s %s\n' "$n" "$d" "${users:-(unused)}"
   done
 }
 cmd_ls() {
-  podman ps -a --filter label=podbox=1 \
-    --format 'table {{.Names}}\t{{index .Labels "podbox.profile"}}\t{{.Status}}\t{{.Ports}}'
+  podman ps -a --filter label=sealpen=1 \
+    --format 'table {{.Names}}\t{{index .Labels "sealpen.profile"}}\t{{.Status}}\t{{.Ports}}'
 }
 
 case "${1:-}" in

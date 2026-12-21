@@ -1,6 +1,6 @@
 # kde profile: GPU-accelerated KDE Plasma desktop streamed to the browser.
 # The Selkies image already includes KDE Plasma, Firefox and Chrome.
-# Per-project tools are layered on top by `podbox`; see tools/.
+# Per-project tools are layered on top by `sealpen`; see tools/.
 FROM ghcr.io/selkies-project/selkies-egl-desktop:26.04
 
 USER 0
