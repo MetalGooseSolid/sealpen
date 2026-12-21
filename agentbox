@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# agentbox - per-project Selkies KDE desktops on rootless Podman.
+#
+#   agentbox build                    build the shared base image from ./Containerfile
+#   agentbox tools                    list available tools
+#   agentbox set <project> [tool...]  choose the tools for a project
+#   agentbox up <project> [dir]       create or start a desktop; optionally bind-mount
+#                                     a host project dir at /home/ubuntu/workspace
+#   agentbox url <project>            print the URL and login
+#   agentbox stop <project>           stop the desktop (state is kept)
+#   agentbox rm <project>             remove the container (home volume is kept)
+#   agentbox purge <project>          remove container, image, home volume, settings
+#   agentbox ls                       list desktops
+#
+# A tool is either a script in ./tools (named without .sh) or apt:<package>.
+# A project's tools are stored one per line in ./projects/<project>.tools,
+# which you can also edit by hand.
+#
+# Environment:
+#   AGENTBOX_BASE    base image           (default localhost/agent-desktop:latest)
+#   AGENTBOX_GPU     CDI device or "none" (default nvidia.com/gpu=all)
+#   AGENTBOX_SIZE    WxH                  (default 1920x1080)
+set -euo pipefail
+
+BASE="${AGENTBOX_BASE:-localhost/agent-desktop:latest}"
+GPU="${AGENTBOX_GPU:-nvidia.com/gpu=all}"
+SIZE="${AGENTBOX_SIZE:-1920x1080}"
+STATE="${XDG_CONFIG_HOME:-$HOME/.config}/agentbox"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+die() { echo "agentbox: $*" >&2; exit 1; }
+
+need_name() {
+  [[ "${1:-}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "project name required (letters, digits, _ . -)"
+}
+
+cname() { echo "agent-$1"; }
+vname() { echo "agent-$1-home"; }
+iname() { echo "localhost/agent-$1:latest"; }
+tfile() { echo "$HERE/projects/$1.tools"; }
+
+password() {
+  local f="$STATE/$1.passwd"
+  if [[ ! -f "$f" ]]; then
+    mkdir -p "$STATE"; chmod 700 "$STATE"
+    (umask 077; head -c 18 /dev/urandom | base64 | tr -d '/+=' > "$f")
+  fi
+  cat "$f"
+}
+
+show_url() {
+  local port
+  port="$(podman port "$(cname "$1")" 8080/tcp | head -n1 | sed 's/.*://')"
+  echo "https://localhost:${port}   user: ubuntu   password: $(password "$1")"
+}
+
+# Print a project's tools, sorted so projects with the same set share layers.
+project_tools() {
+  local f; f="$(tfile "$1")"
+  [[ -f "$f" ]] || return 0
+  grep -v '^[[:space:]]*\(#\|$\)' "$f" | tr -d '[:blank:]' | sort -u
+}
+
+check_tool() {
+  case "$1" in
+    apt:*) [[ "${1#apt:}" =~ ^[a-z0-9][a-z0-9+.-]*$ ]] || die "bad package name: $1" ;;
+    *)     [[ "$1" =~ ^[a-zA-Z0-9_-]+$ && -f "$HERE/tools/$1.sh" ]] \
+             || die "unknown tool: $1 (see 'agentbox tools')" ;;
+  esac
+}
+
+ensure_base() {
+  podman image exists "$BASE" || cmd_build
+}
+
+# Build (or reuse) the image for a project and print its name.
+project_image() {
+  local name="$1" tools t cf
+  tools="$(project_tools "$name")"
+  if [[ -z "$tools" ]]; then echo "$BASE"; return; fi
+
+  mkdir -p "$STATE"
+  cf="$STATE/$name.Containerfile"
+  {
+    echo "FROM $BASE"
+    echo "USER 0"
+    while read -r t; do
+      check_tool "$t"
+      case "$t" in
+        apt:*)
+          echo "RUN apt-get update && apt-get install -y --no-install-recommends ${t#apt:} && rm -rf /var/lib/apt/lists/*" ;;
+        *)
+          echo "COPY tools/$t.sh /tmp/agentbox-tools/$t.sh"
+          echo "RUN bash /tmp/agentbox-tools/$t.sh" ;;
+      esac
+    done <<< "$tools"
+    echo "USER 1000"
+  } > "$cf"
+
+  podman build -t "$(iname "$name")" -f "$cf" "$HERE" >&2
+  iname "$name"
+}
+
+cmd_build() {
+  podman build -t "$BASE" -f "$HERE/Containerfile" "$HERE" >&2
+}
+
+cmd_tools() {
+  local f
+  echo "Already in the base image: KDE Plasma, Firefox, Google Chrome"
+  echo "Tools:"
+  for f in "$HERE"/tools/*.sh; do
+    [[ -f "$f" ]] || continue
+    printf '  %-16s %s\n' "$(basename "$f" .sh)" "$(sed -n '2s/^# *//p' "$f")"
+  done
+  printf '  %-16s %s\n' "apt:<package>" "any package from the Ubuntu archive"
+}
+
+cmd_set() {
+  need_name "${1:-}"
+  local name="$1" t; shift
+  for t in "$@"; do check_tool "$t"; done
+  mkdir -p "$HERE/projects"
+  printf '%s\n' "$@" | grep -v '^$' > "$(tfile "$name")" || true
+  echo "tools for $name: ${*:-(none)}"
+  if podman container exists "$(cname "$name")"; then
+    echo "to apply: agentbox rm $name && agentbox up $name [dir]"
+  fi
+}
+
+cmd_up() {
+  need_name "${1:-}"
+  local name="$1" dir="${2:-}" c image
+  c="$(cname "$name")"
+
+  ensure_base
+  image="$(project_image "$name")"
+
+  if podman container exists "$c"; then
+    if [[ "$(podman container inspect -f '{{.Image}}' "$c")" != "$(podman image inspect -f '{{.Id}}' "$image")" ]]; then
+      echo "note: the image for $name has changed; to apply it run:" >&2
+      echo "      agentbox rm $name && agentbox up $name [dir]" >&2
+    fi
+    podman start "$c" >/dev/null
+    show_url "$name"
+    return
+  fi
+
+  local args=(
+    -d --name "$c"
+    --label agentbox=1
+    --shm-size=2g
+    -e "TZ=${TZ:-$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)}"
+    -e "PASSWD=$(password "$name")"
+    -e "DISPLAY_SIZEW=${SIZE%x*}" -e "DISPLAY_SIZEH=${SIZE#*x}"
+    # Loopback only, host port chosen by Podman; see `agentbox url`.
+    -p 127.0.0.1::8080
+    -v "$(vname "$name"):/home/ubuntu"
+  )
+
+  [[ "$GPU" != "none" ]] && args+=(--device "$GPU")
+
+  if [[ -n "$dir" ]]; then
+    [[ -d "$dir" ]] || die "not a directory: $dir"
+    # Map your host user onto the container's ubuntu user (uid 1000) so files
+    # in the bind mount keep sane ownership on the host.
+    args+=(--userns=keep-id:uid=1000,gid=1000
+           -v "$(realpath "$dir"):/home/ubuntu/workspace:Z")
+  fi
+
+  podman run "${args[@]}" "$image" >/dev/null
+  show_url "$name"
+}
+
+cmd_url()   { need_name "${1:-}"; show_url "$1"; }
+cmd_stop()  { need_name "${1:-}"; podman stop "$(cname "$1")"; }
+cmd_rm()    { need_name "${1:-}"; podman rm -f "$(cname "$1")"; }
+cmd_purge() {
+  need_name "${1:-}"
+  podman rm -f --ignore "$(cname "$1")"
+  podman volume rm --force "$(vname "$1")"
+  podman rmi --force --ignore "$(iname "$1")" 2>/dev/null || true
+  rm -f "$STATE/$1.passwd" "$STATE/$1.Containerfile" "$(tfile "$1")"
+}
+cmd_ls() {
+  podman ps -a --filter label=agentbox=1 \
+    --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
+}
+
+case "${1:-}" in
+  build|tools|set|up|url|stop|rm|purge|ls) c="$1"; shift; "cmd_$c" "$@" ;;
+  *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
